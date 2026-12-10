@@ -618,6 +618,25 @@ class TestScheduledDependencyCorrelation:
             if uris[event.dataset_id].startswith("starbake_"):
                 events[uris[event.dataset_id]] = event
         assert set(events) == {"starbake_customers", "starbake_products", "starbake_orders"}, events
+        # Airflow 2.5.3's dag.test() creates its run without a data interval,
+        # and create_dagrun() then infers the AUTOMATED one, (logical date,
+        # next tick]: the load runs publish their NEXT tick, tomorrow's for the
+        # daily tables, which no run triggered today looks up. A run triggered
+        # from the UI, the REST API or a TriggerDagRunOperator gets the manual
+        # interval, which ends on the last tick as a scheduled run's does, and
+        # so does dag.test() on the later versions. Only that cause skips: an
+        # event dated ahead by a run given the manual interval fails the test.
+        from airflow.models import DagRun
+
+        runs = [
+            session.query(DagRun).filter(DagRun.dag_id == event.source_dag_id, DagRun.run_id == event.source_run_id).one()
+            for event in events.values()
+        ]
+        if all(run.data_interval_start == run.execution_date < run.data_interval_end for run in runs):
+            pytest.skip(
+                "dag.test() gave the load runs the automated data interval (logical date, next tick]: "
+                f"their events carry the next tick, after the logical date {EXECUTION_DATE.isoformat()}"
+            )
         return events
 
     def _start(self, pipeline, triggering_event, triggered_at):
