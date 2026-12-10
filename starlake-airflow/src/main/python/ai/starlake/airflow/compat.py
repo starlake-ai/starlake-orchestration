@@ -131,6 +131,7 @@ __all__ = [
     "install_dataset_extra_forwarding",
     "ti_xcom_pull",
     "ti_xcom_push",
+    "xcom_pull_from_run",
     "get_variable",
 ]
 
@@ -151,6 +152,24 @@ def ti_xcom_pull(context, **kwargs):
     is what the Airflow 2 operator method delegated to.
     """
     return context["ti"].xcom_pull(**kwargs)
+
+
+def xcom_pull_from_run(context, dag_id: str, run_id: str, task_id: str, key: str):
+    """The XCom ``key`` pushed by ``task_id`` in ANOTHER run, ``run_id``, of
+    ``dag_id``, deserialized; None when there is none.
+
+    Airflow 3: the task instance of the context pulls it through the Task SDK
+    (``xcom_pull(run_id=...)``), the only metadata access a task has there.
+    Airflow 2: ``TaskInstance.xcom_pull`` only reads its own run, so the XCom
+    is read from the metadata database, which Airflow 2 tasks always reach,
+    through ``XCom.get_one`` (the XCom backend deserializes it, as for any
+    pull).
+    """
+    if supports_assets():
+        ti = context.get("ti") or context.get("task_instance")
+        return ti.xcom_pull(task_ids=task_id, dag_id=dag_id, key=key, run_id=run_id)
+    from airflow.models.xcom import XCom
+    return XCom.get_one(run_id=run_id, dag_id=dag_id, task_id=task_id, key=key)
 
 
 def get_variable(key, default=None, **kwargs):

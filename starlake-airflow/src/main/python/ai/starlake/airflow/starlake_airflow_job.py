@@ -55,6 +55,7 @@ from ai.starlake.airflow.compat import (
     get_current_context,
     supports_assets,
     supports_inlet_events,
+    xcom_pull_from_run,
 )
 
 from airflow.exceptions import AirflowException
@@ -139,6 +140,15 @@ def triggering_datasets_from_events(triggering_dataset_events) -> List[Dataset]:
 # receive the triggering events, so sl_options_from_events pulls this XCom and
 # merges it with them.
 SL_FOUND_OPTIONS_XCOM_KEY = "sl_found_options"
+
+# Param under which an engine hands the explicit scheduled date given to sl_load
+# or sl_transform over to the StarlakeDatasetMixin: the task's event is dated
+# with it, as its command is (issue #151).
+SL_SCHEDULED_DATE_OVERRIDE_PARAM = "sl_scheduled_date_override"
+
+# The number of most recent successful runs before the scheduled date whose
+# pushed sl_data_interval_end the start task reads (issue #151).
+PREVIOUS_RUNS_CHECKED_LIMIT = 10
 
 def _carries_options(options: Any) -> bool:
     """Whether a sl_options payload carries at least one key in a section:
@@ -371,6 +381,19 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
     def sl_orchestrator(cls) -> Union[StarlakeOrchestrator, str]:
         return StarlakeOrchestrator.AIRFLOW
 
+    @staticmethod
+    def scheduled_date_params(params: dict, scheduled_date: Optional[str]) -> dict:
+        """The params of a LOAD or TRANSFORM task given an explicit
+        scheduled date (``sl_load``/``sl_transform(scheduled_date=...)``, e.g.
+        a per-run file date pulled from an XCom): the StarlakeDatasetMixin
+        dates the task's event with it, as its ``--scheduledDate`` is, so that
+        the date a downstream start task correlates on is the date the command
+        ran with (issue #151). A copy: the caller's params are left as they
+        are."""
+        if not scheduled_date:
+            return params
+        return {**params, SL_SCHEDULED_DATE_OVERRIDE_PARAM: scheduled_date}
+
     def sl_import(self, task_id: str, domain: str, tables: set=set(), **kwargs) -> BaseOperator:
         """Overrides IStarlakeJob.sl_import()
         Generate the Airflow task that will run the starlake `import` command.
@@ -490,53 +513,75 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
 
 
 
-            def find_datasets_events_api(
+            def find_scheduled_events_api(
                     client: StarlakeAirflowApiClient,
                     uri: str,
-                    scheduled_date_to_check_min: datetime,
-                    scheduled_date_to_check_max: datetime,
-                    ts: datetime,
-                    scheduled_date: datetime,
-            ) -> List[DotDict]:
+                    scheduled_date_gt: datetime,
+                    scheduled_date_lte: datetime,
+                    published_lte: datetime,
+            ) -> List[tuple]:
                 """
-                Dataset/asset events for ``uri`` produced by DagRuns whose
-                data_interval_end falls in the checked window, sorted by that
-                data_interval_end ascending, each with the dataset attached.
+                The events for ``uri`` whose OWN sl_scheduled_date falls in
+                (scheduled_date_gt, scheduled_date_lte], as (event, scheduled
+                date) pairs sorted by (scheduled date, publication time, id)
+                ascending: the last pair is the event to retain.
 
-                The window applies to the producing run, not to event recency, so
-                replaying a DAG for an arbitrarily old date finds its events.
-                Executed as a single joined query against the Airflow 2 metadata
-                database, or composed from the paginated REST primitives otherwise
-                (see StarlakeAirflowApiClient.find_dataset_events).
+                The correlation key is the date the framework writes into
+                every event, never the producing run's data interval (issue
+                #151): a producer triggered without a logical date (a
+                TriggerDagRunOperator, a manual run) has no data interval on
+                Airflow 3 and its run_after follows the tick its event
+                carries, and a scheduled producer may run on another schedule
+                than the cron its events carry (a deadline run publishing the
+                06:00 tick at 18:00).
+
+                The events are fetched by publication time and their
+                scheduled dates are compared here: neither the metadata
+                database nor the REST APIs filter on an event's extra. The
+                fetch ends at ``published_lte``, this run's trigger time, and
+                starts one window length before the window: an event is
+                normally published after its sl_scheduled_date, but one dated
+                ahead of its publication (a manual run given a future logical
+                date, clock skew between the scheduler and the API server) is
+                compared too, and only events published well before the window
+                are left out. Replaying an old date reads every event published
+                since that date, with no "most recent events" cut.
+
+                An event that carries Starlake's keys but an unreadable
+                sl_scheduled_date fails the check, as it did before: it is
+                not silently ignored. A foreign producer's unreadable date only
+                removes its event from the candidates.
                 """
-                if scheduled_date_to_check_max > scheduled_date:
-                    # we should include the previous execution of the corresponding dataset
-                    logging.info(
-                        "Finding dataset events for %s with data_interval_end >= %s and <= %s, and with timestamp <= %s",
-                        uri,
-                        scheduled_date_to_check_min.isoformat(),
-                        scheduled_date.isoformat(),
-                        ts.isoformat(),
-                    )
-                    window = {
-                        "data_interval_end_gte": scheduled_date_to_check_min,
-                        "data_interval_end_lte": scheduled_date,
-                    }
-                else:
-                    logging.info(
-                        "Finding dataset events for %s with data_interval_end > %s and <= %s, and with timestamp <= %s",
-                        uri,
-                        scheduled_date_to_check_min.isoformat(),
-                        scheduled_date_to_check_max.isoformat(),
-                        ts.isoformat(),
-                    )
-                    window = {
-                        "data_interval_end_gt": scheduled_date_to_check_min,
-                        "data_interval_end_lte": scheduled_date_to_check_max,
-                    }
-                events = client.find_dataset_events(uri, ts, **window)
-                logging.info("Returning %d filtered events for uri=%s", len(events), uri)
-                return events
+                published_gt = scheduled_date_gt - (scheduled_date_lte - scheduled_date_gt)
+                events = client.find_dataset_events_published(uri, published_lte, timestamp_gt=published_gt)
+                candidates = []
+                undated = 0
+                for event in events:
+                    extra = event.extra or (event.get("dataset") or {}).get("extra") or {}
+                    starlake_event = StarlakeParameters.URI_PARAMETER.value in extra
+                    try:
+                        scheduled_datetime = get_scheduled_datetime(Dataset(uri=uri, extra=extra), strict=starlake_event)
+                    except (ValueError, OverflowError, TypeError) as e:
+                        raise AirflowException(
+                            f"The dataset event {event.get('id')} of {uri} carries an unreadable "
+                            f"{StarlakeParameters.SCHEDULED_DATE_PARAMETER.value} "
+                            f"{extra.get(StarlakeParameters.SCHEDULED_DATE_PARAMETER.value)!r}: {e}"
+                        ) from e
+                    if scheduled_datetime is None:
+                        undated += 1
+                    elif scheduled_date_gt < scheduled_datetime <= scheduled_date_lte:
+                        candidates.append((event, scheduled_datetime))
+                candidates.sort(key=lambda candidate: (
+                    candidate[1],
+                    ts_as_datetime(candidate[0].get("timestamp")) or MIN_UTC,
+                    candidate[0].get("id") or 0,
+                ))
+                print(
+                    f"{len(events)} event(s) for {uri} published within ({published_gt}, {published_lte}], "
+                    f"{len(candidates)} with a scheduled date within ({scheduled_date_gt}, {scheduled_date_lte}]"
+                    + (f", {undated} without a readable scheduled date" if undated else "")
+                )
+                return candidates
 
             def find_dataset_events_published_api(
                     client: StarlakeAirflowApiClient,
@@ -603,13 +648,84 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                     or getattr(run, "logical_date", None)
                 )
 
+            def previous_run_checked_end(run: Any, context: Context, scheduled_date: datetime) -> Optional[datetime]:
+                """The sl_data_interval_end the start task of a previous run
+                pushed: the greatest sl_scheduled_date of the events it
+                accepted, or its own start date when none of them was dated.
+                It is framework-owned data, unlike the run's data interval,
+                which Airflow 3 asset-triggered and manual runs do not have
+                (run_after, a trigger time, stands in for it) (issue #151).
+
+                None when the run pushed none (a manual run skips the check),
+                when the value is not a date, or when it is not before this
+                run's scheduled date (the run would then not precede this one).
+                Raises when the XCom cannot be read at all."""
+                run_id = getattr(run, "run_id", None) or getattr(run, "dag_run_id", None)
+                if not run_id:
+                    return None
+                key = StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value
+                value = xcom_pull_from_run(context, dag_id=getattr(run, "dag_id", None) or dag_id, run_id=run_id, task_id="start", key=key)
+                if value is None:
+                    return None
+                if isinstance(value, datetime):
+                    checked_end = value
+                elif isinstance(value, str):
+                    from dateutil import parser
+                    try:
+                        checked_end = parser.isoparse(value)
+                    except (ValueError, OverflowError) as e:
+                        logging.warning("The %s XCom of the previous run %s is not a date (%r, %s)", key, run_id, value, e)
+                        return None
+                else:
+                    logging.warning("The %s XCom of the previous run %s is not a date (%r)", key, run_id, value)
+                    return None
+                # an offset-less value is read as UTC, never as the worker's
+                # local time
+                if checked_end.tzinfo is None:
+                    checked_end = checked_end.replace(tzinfo=pytz.UTC)
+                checked_end = checked_end.astimezone(pytz.UTC)
+                if checked_end >= scheduled_date:
+                    logging.warning("The previous run %s checked datasets up to %s, not before the scheduled date %s: it is ignored", run_id, checked_end, scheduled_date)
+                    return None
+                return checked_end
+
+            def previous_runs_checked_end(runs: List[Any], context: Context, scheduled_date: datetime, client: Any) -> tuple:
+                """The greatest sl_data_interval_end pushed by the start tasks
+                of the most recent successful runs before the scheduled date
+                (at most PREVIOUS_RUNS_CHECKED_LIMIT), with the run that
+                pushed it; (None, None) when none of them pushed one.
+
+                The most recent run alone is not enough (issue #151): the
+                previous runs are ordered by data_interval_end, a trigger time
+                on Airflow 3, so the most recently triggered run may be a
+                replay of an old date, whose interval end would move the
+                interval start back, or a manual run, which pushed none.
+
+                On Airflow 2 the XComs are read from the metadata database:
+                they are not read when the client found it unreachable, and the
+                runs' data interval ends, logical dates there, stand in."""
+                if not supports_assets() and not getattr(client, "db_available", True):
+                    logging.info("The metadata database is not reachable: the XComs of the previous runs are not read")
+                    return None, None
+                greatest, greatest_run = None, None
+                for run in runs[:PREVIOUS_RUNS_CHECKED_LIMIT]:
+                    try:
+                        checked_end = previous_run_checked_end(run, context, scheduled_date)
+                    except Exception as e:
+                        # a read that fails once fails for every run
+                        logging.warning("The XComs of the previous runs cannot be read (%s): the data interval end is used instead", e)
+                        return None, None
+                    if checked_end is not None and (greatest is None or checked_end > greatest):
+                        greatest, greatest_run = checked_end, run
+                return greatest, greatest_run
+
             def check_datasets(scheduled_date: datetime, datasets: List[Dataset], ts: datetime, context: Context, triggering_uris: Optional[set] = None) -> bool:
                 from croniter import croniter
                 triggering_uris = set(triggering_uris or ())
-                # the window of the publication-time lookup (issue #150):
-                # published after the previous successful run's trigger, up to
-                # this run's trigger — neither moves when a run is cleared,
-                # unlike its start date (ts)
+                # the upper bound of every lookup by publication time (issues
+                # #150, #151): this run's trigger — unlike its start date (ts),
+                # a clear never moves it, and an event published after it has
+                # queued the next run
                 upper_published: datetime = run_trigger_time(context.get("dag_run")) or ts
                 previous_published: Optional[datetime] = None
                 # We start by initializing the result to True (datasets are present)
@@ -655,9 +771,17 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                 if __dag_runs and len(__dag_runs) > 0:
                     # we take the first dag run before the scheduled date
                     __dag_run = __dag_runs[0]
-                    previous_dag_checked = ts_as_datetime(__dag_run.data_interval_end)
+                    # what the start tasks of the recent runs accepted, else
+                    # that run's data interval end (issue #151)
+                    previous_dag_checked, checked_run = previous_runs_checked_end(__dag_runs, context, scheduled_date, client)
+                    if previous_dag_checked is not None:
+                        checked_run_id = getattr(checked_run, "run_id", None) or getattr(checked_run, "dag_run_id", None)
+                        checked_source = f"the sl_data_interval_end the start task of {checked_run_id} pushed"
+                    else:
+                        previous_dag_checked = ts_as_datetime(__dag_run.data_interval_end)
+                        checked_source = "its data interval end"
                     previous_published = run_trigger_time(__dag_run) or ts_as_datetime(getattr(__dag_run, "start_date", None))
-                    print(f"Found previous succeeded dag run {__dag_run.dag_id} with scheduled date {previous_dag_checked}, start date {__dag_run.start_date} and trigger time {previous_published}")
+                    print(f"Found previous succeeded dag run {__dag_run.dag_id} with scheduled date {previous_dag_checked} ({checked_source}), start date {__dag_run.start_date} and trigger time {previous_published}")
 
                 __dag_runs = find_previous_dag_runs_api(dag=dag, client=client, scheduled_date=scheduled_date, at_scheduled_date=True)
                 if __dag_runs and len(__dag_runs) > 0:
@@ -758,8 +882,7 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                     elif scheduled:
                         if data_cycle_mode:
                             # the window ends at the anchor, which no triggering
-                            # event exceeds and which caps the lookup on the
-                            # producing runs; freshness widens it on neither side
+                            # event exceeds; freshness widens it on neither side
                             scheduled_date_to_check_min, scheduled_date_to_check_max = data_cycle_window(self.data_cycle, scheduled_date)
                             print(f"Dataset {dataset.uri} fires in every period of the data cycle {self.data_cycle}: its events are admitted within ({scheduled_date_to_check_min}, {scheduled_date_to_check_max}]")
                         else:
@@ -786,33 +909,24 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                                 if scheduled_datetime > max_scheduled_date:
                                     max_scheduled_date = scheduled_datetime
                         if not found:
-                            events = find_datasets_events_api(client=client, uri=dataset.uri, scheduled_date_to_check_min=scheduled_date_to_check_min, scheduled_date_to_check_max=scheduled_date_to_check_max, ts=ts, scheduled_date=scheduled_date)
-                            if events:
-                                dataset_events: Union[List[DotDict], List] = events
-                                nb_events = len(events)
-                                print(f"Found {nb_events} dataset event(s) for {dataset.uri} between {scheduled_date_to_check_min} and {scheduled_date_to_check_max}")
-                                dataset_event = None
-                                i = 1
-                                # we check the dataset events in reverse order
-                                while i <= nb_events and not found:
-                                    event = dataset_events[-i]
-                                    extra = event.extra or event.dataset.extra or dataset.extra or {}
-                                    scheduled_datetime = get_scheduled_datetime(Dataset(uri=dataset.uri, extra=extra))
-                                    if scheduled_datetime:
-                                        if scheduled_date_to_check_min >= scheduled_datetime or scheduled_datetime > scheduled_date_to_check_max:
-                                            print(f"Dataset event {event.id} for {dataset.uri} with scheduled datetime {scheduled_datetime} not between {scheduled_date_to_check_min} and {scheduled_date_to_check_max}")
-                                            i += 1
-                                        else:
-                                            found = True
-                                            print(f"Dataset event {event.id} for {dataset.uri} with scheduled datetime {scheduled_datetime} between {scheduled_date_to_check_min} and {scheduled_date_to_check_max} found")
-                                            dataset_event = event
-                                            accept_options(dataset.uri, event)
-                                            if scheduled_datetime > max_scheduled_date:
-                                                max_scheduled_date = scheduled_datetime
-                                            break
-                                    else:
-                                        i += 1
-                            if not found:
+                            # the events correlated on their own scheduled
+                            # date (issue #151); the greatest one is retained,
+                            # its latest publication on a tie
+                            candidates = find_scheduled_events_api(
+                                client=client,
+                                uri=dataset.uri,
+                                scheduled_date_gt=scheduled_date_to_check_min,
+                                scheduled_date_lte=scheduled_date_to_check_max,
+                                published_lte=upper_published,
+                            )
+                            if candidates:
+                                event, scheduled_datetime = candidates[-1]
+                                found = True
+                                print(f"Dataset event {event.id} for {dataset.uri} with scheduled datetime {scheduled_datetime} between {scheduled_date_to_check_min} and {scheduled_date_to_check_max} found (published at {event.timestamp})")
+                                accept_options(dataset.uri, event)
+                                if scheduled_datetime > max_scheduled_date:
+                                    max_scheduled_date = scheduled_datetime
+                            else:
                                 missing_datasets.append(dataset)
                     else:
                         # a dependency that did not trigger the run and belongs
@@ -1648,6 +1762,10 @@ class StarlakeDatasetMixin:
                  ) -> None:
         self.task_id = task_id
         params: dict = kwargs.get("params", dict())
+        # the explicit scheduled date the engine ran the command with, if any
+        # (StarlakeAirflowJob.scheduled_date_params): the event carries it too
+        # (issue #151)
+        scheduled_date_override = params.get(SL_SCHEDULED_DATE_OVERRIDE_PARAM)
         # cron: Optional[str] = params.get('cron', None)
         inlets: list = kwargs.get("inlets", [])
         if inlets:
@@ -1682,7 +1800,7 @@ class StarlakeDatasetMixin:
                     self.scheduled_dataset = "{{sl_scheduled_dataset(params.uri, params.cron, ts_as_datetime((dag_run.data_interval_end | default(dag_run.run_after, true)) | ts), params.sl_schedule_parameter_name, params.sl_schedule_format)}}"
                 else:
                     self.scheduled_dataset = None
-                self.scheduled_date = "{{sl_scheduled_date(params.cron, ts_as_datetime((dag_run.data_interval_end | default(dag_run.run_after, true)) | ts))}}"
+                self.scheduled_date = scheduled_date_override or "{{sl_scheduled_date(params.cron, ts_as_datetime((dag_run.data_interval_end | default(dag_run.run_after, true)) | ts))}}"
                 uri = dataset.uri
             else:
                 self.scheduled_dataset = None
@@ -1694,7 +1812,7 @@ class StarlakeDatasetMixin:
                     'sl_schedule_format': None
                 })
                 kwargs['params'] = params
-                self.scheduled_date = "{{sl_scheduled_date(params.cron, ts_as_datetime((dag_run.data_interval_end | default(dag_run.run_after, true)) | ts))}}"
+                self.scheduled_date = scheduled_date_override or "{{sl_scheduled_date(params.cron, ts_as_datetime((dag_run.data_interval_end | default(dag_run.run_after, true)) | ts))}}"
             outlets.append(Dataset(uri=uri, extra=extra))
             kwargs["outlets"] = outlets
             self.template_fields = getattr(self, "template_fields", tuple()) + ("scheduled_dataset", "scheduled_date", "extra",)

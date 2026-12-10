@@ -165,8 +165,9 @@ class TestStartTaskWithoutPreviousDataInterval:
 
     The triggering event here carries no ``sl_cron``: since issue #150 it is
     retained by its presence, with no lookup. The fallback therefore shows in
-    two places: the pushed interval start (the previous run's
-    data_interval_end, else the DAG start date — unchanged by #150), and the
+    two places: the pushed interval start (the interval end the previous run's
+    start task pushed, else that run's data_interval_end, else the DAG start
+    date — issue #151; the fake XCom read finds none here), and the
     publication window of a non-triggering cron-less dependency, which opens at
     the previous run's trigger time, else its start date, else that same
     fallback.
@@ -189,10 +190,10 @@ class TestStartTaskWithoutPreviousDataInterval:
                 return previous_runs
 
             def find_dataset_events(self, uri, timestamp_lte, **window):
-                # the window start is what the previous run's interval end
-                # decides — recording it is what makes these tests diagnostic
+                # no dataset is correlated on a producing run's data interval
+                # any more (issue #151)
                 windows.append(window)
-                return []
+                raise AssertionError(f"find_dataset_events called for {uri} with {window}")
 
             def find_dataset_events_published(self, uri, timestamp_lte, timestamp_gt=None, timestamp_gte=None):
                 # the publication window's lower bound is what the previous
@@ -201,6 +202,9 @@ class TestStartTaskWithoutPreviousDataInterval:
                 return []
 
         monkeypatch.setattr(job_module, "StarlakeAirflowApiClient", FakeClient)
+        # the previous runs of these tests pushed no interval end: their
+        # data_interval_end is what the start task falls back to (issue #151)
+        monkeypatch.setattr(job_module, "xcom_pull_from_run", lambda context, dag_id, run_id, task_id, key: None)
 
         job = StarlakeAirflowBashJob(
             filename="test_airflow.py",

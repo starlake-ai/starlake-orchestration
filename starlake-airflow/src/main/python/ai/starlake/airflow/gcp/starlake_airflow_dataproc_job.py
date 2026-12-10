@@ -244,7 +244,8 @@ class StarlakeAirflowDataprocCluster(StarlakeAirflowOptions):
             params: dict = kwargs.get('params', dict())
             cron = params.get('cron_expr', params.get('cron', None))
             params.update({'cron': cron})
-            kwargs.update({'params': params})
+            # an explicit scheduled date dates the task's event too (issue #151)
+            kwargs.update({'params': self.scheduled_date_params(params, scheduled_date)})
             tmp_arguments = []
             tmp_arguments.append("--scheduledDate")
             # issue #101 (companion to #99) — no single quotes: these arguments
