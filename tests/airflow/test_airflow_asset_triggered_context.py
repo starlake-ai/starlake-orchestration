@@ -238,10 +238,13 @@ class TestStartTaskWithoutPreviousDataInterval:
 
     @staticmethod
     def _pushed(context):
-        return {
+        # the interval read back as sl_dates reads it (issue #171)
+        from tests.airflow.dataset_compat import read_back_interval
+
+        return read_back_interval({
             call.kwargs["key"]: call.kwargs["value"]
             for call in context["task_instance"].xcom_push.call_args_list
-        }
+        })
 
     NO_INTERVAL = {"dag_id": "ing_starlake_transform", "data_interval_end": None, "start_date": None}
     WITH_INTERVAL = {

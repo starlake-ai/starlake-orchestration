@@ -326,6 +326,7 @@ The library supports **Apache Airflow 2.5.0 → 3.x** from a single codebase. It
 | Outlet `extra` carried onto the emitted event (`supports_inlet_events()`) | 2.10 (native `outlet_events` accessor) | forwarded by a thin `DatasetManager.register_dataset_change` wrapper so the runtime `extra` is not dropped (issue #125) |
 | Conditional dataset scheduling — `DatasetAny`/`DatasetAll` via `\|`/`&` (`supports_dataset_conditions()`) | 2.9 | `ALL` uses a native flat-list schedule; `ANY` degrades to `ALL` (flat list) with a logged warning, since OR is not expressible (issue #127) |
 | `retry_exit_code` on `BashOperator`/`BashSensor` (`supports_bash_retry_exit_code()`) | 2.10 | the pre-load sentinel drops `retry_exit_code` so the sensor still constructs; the closed {0,1,2} exit-code contract is a 2.10+ feature (issue #128) |
+| Datetime XCom values (`xcom_stores_datetimes()`) | 2.6 (serde) | the `start` task pushes its interval as ISO 8601 strings, unless XCom pickling is enabled; the `sl_dates`/`ts_as_datetime` macros read both (issue #171) |
 | Assets (replace datasets) (`supports_assets()`) | 3.0 | datasets are used instead |
 
 Notes:

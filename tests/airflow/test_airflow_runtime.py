@@ -660,7 +660,10 @@ class TestScheduledDependencyCorrelation:
         }
         should_continue = pipeline.dag.get_task("start").python_callable
         verdict = should_continue(start_date=(triggered_at + timedelta(seconds=20)).isoformat(), **context)
-        pushed = {call.kwargs["key"]: call.kwargs["value"] for call in task_instance.xcom_push.call_args_list}
+        # the interval read back as sl_dates reads it (issue #171)
+        from tests.airflow.dataset_compat import read_back_interval
+
+        pushed = read_back_interval({call.kwargs["key"]: call.kwargs["value"] for call in task_instance.xcom_push.call_args_list})
         return verdict, pushed
 
     @staticmethod

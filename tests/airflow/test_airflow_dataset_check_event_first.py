@@ -263,11 +263,14 @@ def transform_dag(start_date: datetime = DAG_START_DATE):
 
 
 def pushed(context) -> Dict[str, Any]:
-    """The XComs the start task pushed, by key."""
-    return {
+    """The XComs the start task pushed, by key, its interval read back as the
+    sl_dates macro reads it (issue #171)."""
+    from tests.airflow.dataset_compat import read_back_interval
+
+    return read_back_interval({
         call.kwargs["key"]: call.kwargs["value"]
         for call in context["task_instance"].xcom_push.call_args_list
-    }
+    })
 
 
 def published_event(event_id: int, uri: str, published_at: datetime, scheduled_date: Optional[datetime] = None) -> DotDict:

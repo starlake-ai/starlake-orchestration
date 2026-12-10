@@ -22,6 +22,7 @@ names from a single place.
 """
 
 import functools
+from typing import Any
 
 import airflow
 
@@ -128,6 +129,9 @@ __all__ = [
     "supports_bash_retry_exit_code",
     "supports_assets",
     "api_prefix",
+    "xcom_stores_datetimes",
+    "xcom_datetime",
+    "datetime_from_xcom",
     "install_dataset_extra_forwarding",
     "ti_xcom_pull",
     "ti_xcom_push",
@@ -223,6 +227,44 @@ def supports_assets() -> bool:
 def api_prefix() -> str:
     """REST API prefix: /api/v1 on Airflow 2.x, /api/v2 on Airflow 3.x."""
     return "/api/v2" if supports_assets() else "/api/v1"
+
+
+def xcom_stores_datetimes() -> bool:
+    """Whether the default XCom backend stores a datetime. From Airflow 2.6
+    its JSON encoder delegates to serde, which serializes datetimes; before,
+    it rejects a datetime, unless XCom pickling stores the value pickled
+    (issue #171)."""
+    if airflow_version() >= parse("2.6.0"):
+        return True
+    from airflow.configuration import conf
+    return conf.getboolean("core", "enable_xcom_pickling", fallback=False)
+
+
+def xcom_datetime(value: Any) -> Any:
+    """A datetime as an XCom value the running Airflow can store: the datetime
+    itself where the XCom backend stores datetimes, its ISO 8601 string
+    otherwise (Airflow 2.5 without XCom pickling, issue #171), an offset-less
+    datetime being written as UTC, as the readers read an offset-less value.
+    Any other value is returned unchanged. :func:`datetime_from_xcom` reads
+    both shapes back."""
+    from datetime import datetime, timezone
+    if isinstance(value, datetime) and not xcom_stores_datetimes():
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return value
+
+
+def datetime_from_xcom(value: Any) -> Any:
+    """The datetime an XCom pushed through :func:`xcom_datetime` holds: the
+    value itself, or the datetime its ISO 8601 string encodes, with the offset
+    it was written with (``datetime.fromisoformat``, the inverse of the
+    ``isoformat`` that wrote it; any other string raises ``ValueError``). A
+    value that is neither a string nor a datetime is returned unchanged."""
+    if isinstance(value, str):
+        from datetime import datetime
+        return datetime.fromisoformat(value)
+    return value
 
 
 def install_dataset_extra_forwarding() -> bool:

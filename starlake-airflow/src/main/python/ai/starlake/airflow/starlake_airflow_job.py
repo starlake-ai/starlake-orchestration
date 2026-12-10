@@ -55,6 +55,7 @@ from ai.starlake.airflow.compat import (
     get_current_context,
     supports_assets,
     supports_inlet_events,
+    xcom_datetime,
     xcom_pull_from_run,
 )
 
@@ -953,9 +954,11 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                 if checked:
                     print(f"All datasets checked: {', '.join([dataset.uri for dataset in datasets])}")
                     print(f"Starlake start date will be set to {previous_dag_checked}")
-                    context['task_instance'].xcom_push(key=StarlakeParameters.DATA_INTERVAL_START_PARAMETER.value, value=previous_dag_checked)
+                    # an ISO 8601 string where the XCom backend cannot store a
+                    # datetime (Airflow 2.5 without XCom pickling, issue #171)
+                    context['task_instance'].xcom_push(key=StarlakeParameters.DATA_INTERVAL_START_PARAMETER.value, value=xcom_datetime(previous_dag_checked))
                     print(f"Starlake end date will be set to {max_scheduled_date}")
-                    context['task_instance'].xcom_push(key=StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value, value=max_scheduled_date)
+                    context['task_instance'].xcom_push(key=StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value, value=xcom_datetime(max_scheduled_date))
                     if found_options:
                         # pushed only when there is something to relay: a run
                         # whose accepted events carry no run variables pushes
