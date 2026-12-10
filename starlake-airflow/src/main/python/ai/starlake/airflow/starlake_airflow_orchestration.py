@@ -32,7 +32,7 @@ from ai.starlake.orchestration import AbstractOrchestration, StarlakeSchedule, S
 
 from airflow import DAG
 
-from ai.starlake.airflow.compat import BaseOperator, Dataset, TaskGroup, get_current_context, supports_dataset_conditions, airflow_version
+from ai.starlake.airflow.compat import BaseOperator, Dataset, TaskGroup, datetime_from_xcom, get_current_context, supports_dataset_conditions, airflow_version
 
 from ai.starlake.airflow.starlake_airflow_api import StarlakeAirflowApiClient
 
@@ -159,6 +159,10 @@ class AirflowPipeline(AbstractPipeline[DAG, BaseOperator, TaskGroup, Dataset], A
             sl_data_interval_start = ti.xcom_pull(task_ids="start", key=StarlakeParameters.DATA_INTERVAL_START_PARAMETER.value)
             sl_data_interval_end = ti.xcom_pull(task_ids="start", key=StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value)
             if sl_data_interval_start and sl_data_interval_end:
+                # ISO 8601 strings where the XCom backend cannot store a
+                # datetime (Airflow 2.5 without XCom pickling, issue #171)
+                sl_data_interval_start = datetime_from_xcom(sl_data_interval_start)
+                sl_data_interval_end = datetime_from_xcom(sl_data_interval_end)
                 return f"{StarlakeParameters.DATA_INTERVAL_START_PARAMETER.value}='{sl_data_interval_start.strftime(sl_timestamp_format)}',{StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value}='{sl_data_interval_end.strftime(sl_timestamp_format)}'"
             return sl_cron_start_end_dates(cron_expr, start_time, sl_timestamp_format)
 

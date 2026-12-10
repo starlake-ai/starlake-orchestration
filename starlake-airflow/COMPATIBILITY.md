@@ -60,6 +60,8 @@ Since #150 a triggering event whose dataset declares **no cron** is **retained b
 
 Determines `previous_dag_checked` / `last_dag_checked`, the anchor dates for the freshness window. Now a thin wrapper over `client.find_previous_dag_runs(dag_id, scheduled_date, leaf_task_ids, at_scheduled_date)`.
 
+Since #151, `previous_dag_checked` (pushed as `sl_data_interval_start`) is no longer the selected run's `data_interval_end`. It is the greatest `sl_data_interval_end` XCom pushed by the `start` task of the `PREVIOUS_RUNS_CHECKED_LIMIT` (10) most recent successful runs before `scheduled_date`: a scheduled date the check accepted, owned by the framework. An Airflow 3 asset-triggered or manual run has no data interval, and its `run_after` is a trigger time. Reading several runs keeps the interval start where the data stands: a replay triggered last, whose end is older, does not move it back, and a manual run that skipped the check (no XCom) is passed over. `compat.xcom_pull_from_run` reads the XCom with `XCom.get_one(dag_id, run_id, task_id, key)` on Airflow 2 (metadata database) and with `ti.xcom_pull(dag_id=..., run_id=..., task_ids=..., key=...)` through the task SDK on Airflow 3. A value that cannot be parsed, or that is not before `scheduled_date`, is ignored. The first read failure stops the scan, so a broken transport is not retried for every run. On Airflow 2 without a reachable metadata database (REST v1 fallback) no XCom is read. Without any usable value, the most recent run's `data_interval_end` remains the fallback, else the DAG's `start_date`. The selection of the previous runs itself is unchanged.
+
 **Old implementation** (`find_previous_dag_runs`, `@provide_session`) — one SQL query:
 
 - `DagRun` where `dag_id = X`, `state = SUCCESS`, `data_interval_end <(=) scheduled_date`;
@@ -76,9 +78,9 @@ Determines `previous_dag_checked` / `last_dag_checked`, the anchor dates for the
 
 > Note: an interim version of this branch filtered on `end_date` instead of `data_interval_end` — a semantic drift from the old implementation, corrected by #53 on both transports.
 
-### Step 3 — Which dataset events fall in the checked window? (`find_datasets_events_api`)
+### Step 3 — Which dataset events fall in the checked window? (the former `find_datasets_events_api`)
 
-The heart of the freshness check. Now a thin wrapper over `client.find_dataset_events(uri, ts, data_interval_end_gt/gte/lte)`.
+The heart of the freshness check until #151. It was a thin wrapper over `client.find_dataset_events(uri, ts, data_interval_end_gt/gte/lte)`. Since #151, `check_datasets` no longer calls it: scheduled datasets are correlated on their events' own scheduled date (Step 3c). The client keeps `find_dataset_events` and its three transports, described below.
 
 **Old implementation** (`find_dataset_events`, `@provide_session`) — one SQL query:
 
@@ -100,7 +102,7 @@ This is the property that makes **replay/backfill correct**: the window applies 
 
 Same inputs, same outputs, same replay semantics; the join is computed client-side because the REST API cannot express it.
 
-Since #150 this lookup serves the **scheduled** datasets only (a cron of their own, or a `data_cycle`).
+From #150 to #151 this lookup served the **scheduled** datasets only (a cron of their own, or a `data_cycle`). Since #151 it has no caller in `check_datasets`.
 
 ### Step 3b — Which events of a non-scheduled dataset were published in the window? (`find_dataset_events_published_api`)
 
@@ -114,9 +116,22 @@ A non-scheduled dataset that did **not** trigger the run is now looked up by **p
 
 Every transport returns the events sorted by `(timestamp, id)`, the dataset attached; an unknown dataset yields none.
 
+### Step 3c — Which events of a scheduled dataset carry a scheduled date in the window? (`find_scheduled_events_api`)
+
+A **deliberate departure** from the old implementation (#151). Step 3 correlated a scheduled dataset on its **producing run's** `data_interval_end`, which is `run_after` on Airflow 3 for a run without a data interval. It then applied the same window to the event's own `sl_scheduled_date`. No window admitted both for a producer triggered between two ticks: a `TriggerDagRunOperator` without logical date or a manual run has `run_after = t`, later than the tick its event carries. The check then failed, and the transform ended green having executed nothing. A deadline run publishing the 06:00 tick at 18:00 failed in the same way on both versions. Step 3 also capped the producing run at the anchor when the window ended after it, so a run triggered by an earlier slot published late missed the later slot.
+
+A scheduled dataset that did **not** trigger the run now goes through the primitive of Step 3b:
+
+- **Fetch:** `client.find_dataset_events_published(uri, timestamp_lte=U, timestamp_gt=min - (max - min))` returns the events published up to this run's trigger time `U`, as in Step 3b, and after one window length before the window start. An event is normally published at or after its `sl_scheduled_date`; the margin keeps an event dated slightly ahead of its publication (a cron evaluated at the end of an interval, a clock skew) within reach. Neither bound moves when a run is cleared.
+- **Filter:** the window `(min, max]` is applied client-side to each event's own `sl_scheduled_date`, since no transport filters on an event's extra. A Starlake event (its extra carries `sl_uri`) with an unreadable `sl_scheduled_date` fails the check with an `AirflowException`: the contract is broken, and ignoring it would end the run green with nothing executed. An event published by another producer without a readable date is ignored.
+- **Pick:** the greatest `sl_scheduled_date` wins; on a tie the latest publication wins, then the greatest id.
+- **Replay:** the property is kept. Every event published since the window start is read, with no "most recent events" cut.
+
+The contract this rests on is pinned by [tests/airflow/test_airflow_scheduled_date_contract.py](../tests/airflow/test_airflow_scheduled_date_contract.py): the `sl_scheduled_date` of a load or transform event equals the `--scheduledDate` its command ran with, for every run type on both versions and on every engine (bash, Cloud Run, Dataproc, Fargate). An explicit `scheduled_date` given to `sl_load`/`sl_transform` dates the command and the event alike: the engine passes it to the event through the task's params (`SL_SCHEDULED_DATE_OVERRIDE_PARAM`). Before #151 it replaced the command argument only, and the event kept the run's date.
+
 ### Step 4 — Freshness decision (`check_datasets`)
 
-For the **scheduled** datasets, unchanged from the old branch: walk the returned events in reverse, extract each event's scheduled datetime from `extra` (falling back to the dataset extra), and decide `found`/`missing` per dataset against the cron window. For the **non-scheduled** datasets (#150): a triggering one is retained by its presence (Step 1); a non-triggering one is found when Step 3b returns an event — its readable `sl_scheduled_date` raises the pushed interval end with no `freshness` cap, and an event without one counts as present. Works identically on both versions because Steps 2–3b deliver the identical normalized inputs.
+For the **scheduled** datasets: a triggering one is still compared with its cron window. Since #151, a non-triggering one is found when Step 3c returns a candidate, and the retained event (the greatest `sl_scheduled_date` in the window, the latest publication on a tie) raises the pushed interval end. For the **non-scheduled** datasets (#150): a triggering one is retained by its presence (Step 1); a non-triggering one is found when Step 3b returns an event — its readable `sl_scheduled_date` raises the pushed interval end with no `freshness` cap, and an event without one counts as present. Works identically on both versions because Steps 2–3c deliver the identical normalized inputs.
 
 ---
 
@@ -143,7 +158,7 @@ The joined lookups are built on four primitives, each verified against the publi
 
 ### `find_dataset_events_published(uri, timestamp_lte, timestamp_gt=None, timestamp_gte=None)` (#150)
 
-Not a primitive but the second joined lookup, next to `find_dataset_events`; bounded on the event's own `timestamp`.
+Not a primitive but the second joined lookup, next to `find_dataset_events`; bounded on the event's own `timestamp`. Since #151 it also serves the scheduled datasets (Step 3c).
 
 | Transport | Mechanics |
 |---|---|
@@ -180,11 +195,12 @@ All REST collection reads go through `_get_paged`: a `total_entries`-driven offs
 |---|---|---|---|
 | Previous-runs lookup | 1 SQL query, anti-join | same query via the client | ✅ identical (+ tighter subquery) |
 | Window filter column | `data_interval_end` | `data_interval_end` | ✅ identical |
-| Dataset-events lookup (scheduled datasets) | 1 joined SQL query, window in the join, no limit | same query via the client | ✅ identical |
+| Dataset-events lookup (scheduled datasets) | 1 joined SQL query, window on the producing run's `data_interval_end`, no limit | 1 query on the event's own `timestamp` in `(min - (max - min), U]`, then the window on its `sl_scheduled_date` (#151) | ➖ deliberate departure |
+| `previous_dag_checked` | the previous successful run's `data_interval_end` | the greatest `sl_data_interval_end` pushed by the `start` task of the 10 most recent successful runs, else the most recent run's `data_interval_end` (#151) | ➖ deliberate departure |
 | Triggering event whose dataset declares no cron | looked up like any non-scheduled dataset | retained by its presence, no lookup (#150) | ➖ deliberate departure |
 | Non-scheduled datasets that did not trigger the run | the joined query, window on the producing run's `data_interval_end` around `previous_dag_checked ± freshness` | 1 query on the event's own `timestamp` in `(P_prev, U]`, trigger times (#150) | ➖ deliberate departure |
-| Replay of arbitrarily old dates | ✅ (window in join) | ✅ (window in join) | ✅ identical |
-| Ordering | SQL (`data_interval_end`) | SQL, same clauses | ✅ identical |
+| Replay of arbitrarily old dates | ✅ (window in join) | ✅ (every event published since the window start, #151) | ✅ equivalent — heavier for an old date |
+| Ordering | SQL (`data_interval_end`) | SQL by `(timestamp, id)`; the greatest `sl_scheduled_date` retained, the latest publication on a tie (#151) | ➖ deliberate departure |
 | Result objects | ORM rows, native datetimes | `DotDict`, ISO-8601 strings | ⚠️ equivalent — consumers parse via `ts_as_datetime` (they already did for REST) |
 | Session usage | one `@provide_session` session per check | one `create_session` per client call | ⚠️ equivalent — a few more sub-millisecond checkouts from the same pool; no cross-query snapshot (irrelevant: append-only tables) |
 | `@prepare_lineage` on `pre_execute` | explicit | dropped (absent in Airflow 3); core still applies it | ✅ equivalent |
@@ -199,9 +215,10 @@ All REST collection reads go through `_get_paged`: a `total_entries`-driven offs
 | Datasets | Assets (`compat.Dataset = airflow.sdk.Asset`) | none — same constructor shape (`uri`, `extra`) |
 | Triggering events | `triggering_asset_events` / `AssetEvent` | none |
 | Previous-runs lookup | REST composition, `run_after` window, paginated skipped-leaf exclusion | `run_after == data_interval_end` for **scheduled** runs; for asset-triggered runs `run_after` is the trigger time and `data_interval_end` may be null — the client-side final sort treats nulls last |
-| Dataset-events lookup | REST composition (asset by uri_pattern → events by timestamp → runs by run_after window → client-side join) | complete (paginated) but O(#producing DAGs + pages) HTTP calls where Airflow 2 does 1 SQL query |
+| Scheduled datasets lookup (#151) | REST composition (asset by uri_pattern → events by `timestamp_gte`/`timestamp_lte`, bounds re-applied client-side), then the `sl_scheduled_date` window client-side | none — no producing run is involved, so a run without a data interval is no obstacle |
+| Previous run's `sl_data_interval_end` (#151) | `ti.xcom_pull(dag_id=..., run_id=..., task_ids="start", key=...)` through the task SDK | none — the run's `data_interval_end` (its `run_after`) remains the fallback |
 | Non-scheduled datasets lookup (#150) | REST composition (asset by uri_pattern → events by `timestamp_gte`/`timestamp_lte`, bounds re-applied client-side) | none — no producing run is involved, so a run without a data interval is no obstacle |
-| Replay of old dates | ✅ window on the producing run, native `timestamp_lte`, full pagination | none |
+| Replay of old dates | ✅ every event published since the window start, native `timestamp_gte`/`timestamp_lte`, full pagination | O(events published since that date) |
 | Authentication | JWT bearer (`/auth/token`), Google access token (ADC) on a managed instance | requires api-server reachability from workers; a Google-managed instance runs no auth manager, so `/auth/token` and the `airflow_api` connection have no object there |
 | Lineage inlets XCom | hook removed in Airflow 3 | conversion in the mixin is a no-op there — harmless |
 | Runtime `sl_options` fragment | context key selected at DAG-build time: `triggering_asset_events` (3.x) / `triggering_dataset_events` (2.x) — #54 | none |
@@ -212,6 +229,9 @@ All REST collection reads go through `_get_paged`: a `total_entries`-driven offs
 - **Timestamps are ISO strings**, not datetimes, in everything the client returns. All in-tree consumers parse them (`ts_as_datetime`, `_as_datetime`); new consumers must too.
 - **REST v1 fallback for events is heavy**: v1 has no timestamp filter, so the fallback paginates *all* events of the dataset before filtering client-side — for both joined lookups, `find_dataset_events` and `find_dataset_events_published`. This path only runs when the Airflow 2 database is unreachable — an unusual deployment.
 - **The strict lower bound of `find_dataset_events_published` is never sent to `/api/v2`**: Airflow 3.0.x accepts only `timestamp_gte`/`timestamp_lte` and FastAPI ignores an unknown query parameter, which would silently widen the window. `timestamp_gte` is sent instead and every bound is re-applied client-side, so the result is identical on every 3.x.
+- **A replay of an old date reads every event published since its window start** (#151): the scheduled lookup no longer narrows the events by their producing run, so its cost grows with the events published since that date (one SQL query on Airflow 2, paginated on Airflow 3).
+- **Airflow queue coalescing can hide an event published just after the trigger time** (both versions): an asset-triggered run is created after its `run_after`, and Airflow attaches to it the events queued until its creation. An event published in between belongs to the run's queue, but its `timestamp` is after `U`, so the lookups of Steps 3b and 3c do not return it for a dataset that did not trigger the run. The next run triggered by that dataset finds it. The bound is kept on the trigger time because it does not move when a run is cleared, and because it keeps two runs from accepting the same event.
+- **The `start` task's interval XComs are ISO 8601 strings on Airflow 2.5 without XCom pickling** (#171): that version's JSON XCom backend rejects a datetime, and the task failed on pushing its interval once all its datasets were found. `compat.xcom_datetime` pushes the ISO 8601 string there (an offset-less datetime written as UTC) and the datetime everywhere else: from 2.6 the encoder serializes datetimes through serde, and XCom pickling stores the value pickled. `sl_dates` now parses the strings (`compat.datetime_from_xcom`), as `ts_as_datetime` and the previous runs' interval end (#151) already did; a user template that pulls `sl_data_interval_start`/`sl_data_interval_end` itself gets a string on that version.
 - **`order_by` on v1 is single-field** and cannot sort by `data_interval_end`; the `execution_date` proxy is correct for schedule-generated runs. The joined lookups do not rely on server ordering — the final client-side sort is authoritative.
 - The dead legacy branch calling the removed SQLAlchemy `find_dataset_events` (an undefined name that would have raised `NameError`) was removed from `check_datasets`.
 
@@ -227,6 +247,8 @@ All REST collection reads go through `_get_paged`: a `total_entries`-driven offs
 | #54 | `sl_transform` runtime options fragment built with the version-appropriate triggering-events context key |
 | #55 | `AirflowPipeline.run()`/`delete()` routed through `StarlakeAirflowApiClient` (version-appropriate API and auth, explicit `base_url`/credential overrides) |
 | #150 | datasets produced by non-scheduled DAGs: a cron-less triggering event is retained by its presence; a cron-less dependency that did not trigger the run is found by publication time, `(previous successful run's trigger time, this run's trigger time]`, through the new `find_dataset_events_published` (three transports); the anchor key uses an aware minimum. Scheduled datasets unchanged (#151) |
+| #151 | datasets produced by scheduled DAGs: a scheduled dependency that did not trigger the run is correlated on its events' own `sl_scheduled_date`, fetched by publication time `(one window length before the window start, this run's trigger time]` through `find_dataset_events_published`; the greatest scheduled date is retained, the latest publication on a tie; a Starlake event with an unreadable scheduled date fails the check; `previous_dag_checked` is the greatest `sl_data_interval_end` XCom of the 10 most recent successful runs (`compat.xcom_pull_from_run`); an explicit `scheduled_date` dates the event too, on every engine; `check_datasets` no longer calls `find_dataset_events` |
+| #171 | Airflow 2.5: the `start` task pushes its interval as ISO 8601 strings where the XCom backend cannot store a datetime (no XCom pickling), instead of failing (`compat.xcom_datetime`); `sl_dates` parses them (`compat.datetime_from_xcom`), as `ts_as_datetime` and the previous runs' interval end already did |
 
 ## 8. Verification
 
@@ -249,6 +271,10 @@ Claim-to-test mapping, all in [tests/airflow/test_airflow_api_client.py](../test
 | Publication-time lookup over REST: v2 never sends `timestamp_gt`, bounds re-applied client-side, keys normalized; v1 sends no timestamp filter; unknown dataset; transport selection (#150) | `test_find_dataset_events_published_*` |
 | Cron-less triggering event retained by its presence, whatever `data_cycle` says; sd-less or unreadable dates tolerated (#150) | [tests/airflow/test_airflow_dataset_check_event_first.py](../tests/airflow/test_airflow_dataset_check_event_first.py) `TestNonScheduledTriggeringEvent` |
 | Non-triggering cron-less dependency found by publication time in `(P_prev, U]`; replay-stable (#150) | same module, `TestNonTriggeringPublicationLookup` |
-| Scheduled datasets, the pushed interval start and the silent skip unchanged (#150) | same module, `TestScheduledDatasetsUnchanged`, `TestPreviousDagCheckedUnchanged`, `TestNoGuardRail` |
+| The silent skip unchanged (#150) | same module, `TestNoGuardRail` |
+| Scheduled dependency correlated on its events' `sl_scheduled_date`: producers triggered between two ticks (both versions), a deadline run, an earlier slot published late, the window bounds, an event dated ahead of its publication, a Starlake event with an unreadable date failing the check, the retained event and its tie-breaks, a replay refused on its date (#151) | [tests/airflow/test_airflow_scheduled_dataset_correlation.py](../tests/airflow/test_airflow_scheduled_dataset_correlation.py) |
+| `previous_dag_checked` read from the XCom of the most recent runs, with its fallbacks: a replay or a manual run triggered last, the 10-run limit, a failing read, Airflow 2 without metadata database; both transports and the task SDK signature (#151) | same module, `TestPreviousRunCheckedEnd`, `TestXcomPullFromRun` |
+| `sl_scheduled_date` equals `--scheduledDate` for every run type on both versions and on every engine; an explicit `scheduled_date` dates the command and the event (#151) | [tests/airflow/test_airflow_scheduled_date_contract.py](../tests/airflow/test_airflow_scheduled_date_contract.py) |
 | Optional connection on 2.x | `test_client_tolerates_missing_connection_on_airflow_2` |
-| End-to-end via `dag.test()` on Airflow 2.10.5 (live metadata DB) | [tests/airflow/test_airflow_runtime.py](../tests/airflow/test_airflow_runtime.py) — 7/7 passing |
+| Every value the `start` task pushes stored by the installed Airflow 2's own XCom serializer (which rejects a datetime before 2.6), its interval read back to the checked dates; ISO 8601 strings on Airflow 2.5 without XCom pickling, datetimes on 2.6+ or with pickling; `sl_dates` and `ts_as_datetime` read both shapes (#171) | [tests/airflow/test_airflow_xcom_datetime.py](../tests/airflow/test_airflow_xcom_datetime.py) |
+| End-to-end via `dag.test()` on Airflow 2.10.5 (live metadata DB), including the scheduled correlation: the daily loads found by the run their last load triggered, the trigger-time bound to the microsecond, the interval start read from the previous run's XCom (#151; skipped where `dag.test()` gives the load runs the automated data interval, as on Airflow 2.5.3: their events then carry the next tick) | [tests/airflow/test_airflow_runtime.py](../tests/airflow/test_airflow_runtime.py), `TestScheduledDependencyCorrelation` for #151 |

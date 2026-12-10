@@ -59,3 +59,22 @@ except ImportError:  # pragma: no cover — collection guard only
 
 # Name of the condition attribute on dataset/asset-triggered timetables.
 CONDITION_ATTR = "asset_condition" if SUPPORTS_ASSETS else "dataset_condition"
+
+
+def read_back_interval(pushed: dict) -> dict:
+    """The XComs the start task pushed, its interval read back as the sl_dates
+    macro reads it: datetimes where the XCom backend stores them, ISO 8601
+    strings otherwise (Airflow 2.5 without XCom pickling, issue #171). The
+    shape pushed is asserted first, so that reading it back cannot hide a
+    wrong one."""
+    from datetime import datetime
+
+    from ai.starlake.airflow.compat import datetime_from_xcom, xcom_stores_datetimes
+    from ai.starlake.common import StarlakeParameters
+
+    values = dict(pushed)
+    for key in (StarlakeParameters.DATA_INTERVAL_START_PARAMETER.value, StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value):
+        if values.get(key) is not None:
+            assert isinstance(values[key], datetime if xcom_stores_datetimes() else str), (key, values[key])
+            values[key] = datetime_from_xcom(values[key])
+    return values

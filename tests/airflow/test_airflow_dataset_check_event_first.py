@@ -29,9 +29,12 @@ Pinned here:
 - a cron-less dependency that did not trigger the run is found by
   publication time: the most recently published event in
   ``(previous successful run's trigger time, this run's trigger time]``;
-- nothing changes for datasets produced by scheduled DAGs (issue #151), for
-  the previous run's data interval, nor for a run that fails its check (no
-  guard rail: it keeps being skipped silently).
+- a run that fails its check keeps being skipped silently (no guard rail).
+
+The datasets produced by scheduled DAGs, and the previous run's interval end,
+are pinned in test_airflow_scheduled_dataset_correlation.py (issue #151): no
+dataset is correlated on a producing run's data interval any more, which the
+shared FakeLookups harness enforces.
 """
 
 from __future__ import annotations
@@ -91,24 +94,30 @@ class FakeLookups:
     - ``find_dataset_events_published`` FILTERS the seeded per-URI events by
       the requested publication window — so every verdict depends on the
       bounds the start task asks for — and returns them sorted by
-      ``(timestamp, id)``, like the real client;
-    - ``find_dataset_events`` (the producing-run-interval join, the scheduled
-      branch's lookup) records its window and returns the seeded events, and
-      REFUSES the URIs that must never be correlated on a producing run's
-      data interval any more.
+      ``(timestamp, id)``, like the real client. Both lookups go through it:
+      by publication time (issue #150) and by scheduled date (issue #151);
+    - ``find_dataset_events`` (the producing-run-interval join) is REFUSED:
+      no dataset is correlated on a producing run's data interval any more
+      (issue #151);
+    - the XComs pushed by the start task of a previous run are read from
+      ``previous_xcoms`` ({run_id: {key: value}}) in place of
+      ``xcom_pull_from_run``, only for the task "start" of a seeded previous
+      run, under its own dag_id;
+    - ``db_available`` is what the client found of the Airflow 2 metadata
+      database.
     """
 
     def __init__(
             self,
             previous_runs: Iterable[Any] = (),
             published: Optional[Dict[str, List[DotDict]]] = None,
-            joined: Optional[Dict[str, List[DotDict]]] = None,
-            forbid_interval_lookup: Iterable[str] = (),
+            previous_xcoms: Optional[Dict[str, Dict[str, Any]]] = None,
+            db_available: bool = True,
     ) -> None:
         self.previous_runs = list(previous_runs)
         self.published = published or {}
-        self.joined = joined or {}
-        self.forbid_interval_lookup = set(forbid_interval_lookup)
+        self.previous_xcoms = previous_xcoms or {}
+        self.db_available = db_available
         self.calls: List[tuple] = []
 
     def install(self, monkeypatch) -> "FakeLookups":
@@ -116,9 +125,21 @@ class FakeLookups:
 
         lookups = self
 
+        def xcom_pull_from_run(context, dag_id, run_id, task_id, key):
+            lookups.calls.append(("xcom_pull_from_run", {"dag_id": dag_id, "run_id": run_id, "task_id": task_id, "key": key}))
+            run = next((r for r in lookups.previous_runs if getattr(r, "run_id", None) == run_id), None)
+            if task_id != "start" or run is None or getattr(run, "dag_id", dag_id) != dag_id:
+                return None
+            value = lookups.previous_xcoms.get(run_id, {}).get(key)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        monkeypatch.setattr(job_module, "xcom_pull_from_run", xcom_pull_from_run)
+
         class Client:
             def __init__(self, **kwargs):
-                pass
+                self.db_available = lookups.db_available
 
             def find_previous_dag_runs(self, dag_id, scheduled_date, leaf_task_ids, at_scheduled_date=False):
                 lookups.calls.append(("find_previous_dag_runs", {"at_scheduled_date": at_scheduled_date}))
@@ -145,12 +166,10 @@ class FakeLookups:
                 # recorded first: were the refusal below ever swallowed, the
                 # call would still show in event_lookups()
                 lookups.calls.append(("find_dataset_events", dict(uri=uri, timestamp_lte=timestamp_lte, **window)))
-                if uri in lookups.forbid_interval_lookup:
-                    raise AssertionError(
-                        f"{uri} declares no schedule: it must not be correlated on a producing "
-                        f"run's data interval (find_dataset_events called with {window})"
-                    )
-                return list(lookups.joined.get(uri, []))
+                raise AssertionError(
+                    f"{uri} must not be correlated on a producing run's data interval "
+                    f"(find_dataset_events called with {window})"
+                )
 
         monkeypatch.setattr(job_module, "StarlakeAirflowApiClient", Client)
         return self
@@ -159,7 +178,7 @@ class FakeLookups:
         return [kwargs for name, kwargs in self.calls if name == method]
 
     def event_lookups(self) -> List[tuple]:
-        return [(name, kwargs) for name, kwargs in self.calls if name != "find_previous_dag_runs"]
+        return [(name, kwargs) for name, kwargs in self.calls if name not in ("find_previous_dag_runs", "xcom_pull_from_run")]
 
 
 def declared(name: str, cron: Optional[str] = None, freshness: int = 0):
@@ -244,11 +263,14 @@ def transform_dag(start_date: datetime = DAG_START_DATE):
 
 
 def pushed(context) -> Dict[str, Any]:
-    """The XComs the start task pushed, by key."""
-    return {
+    """The XComs the start task pushed, by key, its interval read back as the
+    sl_dates macro reads it (issue #171)."""
+    from tests.airflow.dataset_compat import read_back_interval
+
+    return read_back_interval({
         call.kwargs["key"]: call.kwargs["value"]
         for call in context["task_instance"].xcom_push.call_args_list
-    }
+    })
 
 
 def published_event(event_id: int, uri: str, published_at: datetime, scheduled_date: Optional[datetime] = None) -> DotDict:
@@ -286,7 +308,7 @@ class TestNonScheduledTriggeringEvent:
     def test_start_task_runs_when_triggered_by_a_non_scheduled_load(self, monkeypatch):
         """The issue #150 reproduction: one cron-less dependency, no previous
         successful run, and lookups that would find nothing."""
-        lookups = FakeLookups(forbid_interval_lookup={URI_A}).install(monkeypatch)
+        lookups = FakeLookups().install(monkeypatch)
         should_continue = start_callable(not_scheduled=[declared(SINK_A)])
         context = asset_triggered_context(transform_dag(), self._triggered_by_a_manual_load())
 
@@ -319,7 +341,7 @@ class TestNonScheduledTriggeringEvent:
             start >> end
 
         assert [dataset.uri for dataset in pipeline.not_scheduled_datasets] == [URI_A]
-        lookups = FakeLookups(forbid_interval_lookup={URI_A}).install(monkeypatch)
+        lookups = FakeLookups().install(monkeypatch)
         should_continue = pipeline.dag.get_task("start").python_callable
         context = asset_triggered_context(pipeline.dag, self._triggered_by_a_manual_load())
 
@@ -333,7 +355,7 @@ class TestNonScheduledTriggeringEvent:
         manual producer's date — never on the cycle's boundary — failed the
         cycle range: bootstrap and replay loads must not be blocked by the
         consumer's business cycle."""
-        lookups = FakeLookups(forbid_interval_lookup={URI_A}).install(monkeypatch)
+        lookups = FakeLookups().install(monkeypatch)
         should_continue = start_callable(
             not_scheduled=[declared(SINK_A)],
             options={"data_cycle_enabled": "true", "data_cycle": "0 0 * * *"},
@@ -348,7 +370,7 @@ class TestNonScheduledTriggeringEvent:
         """The anchor was chosen with a NAIVE datetime.min against aware dates:
         a foreign event (no sl_scheduled_date) triggering together with a
         Starlake event raised TypeError before any check ran."""
-        lookups = FakeLookups(forbid_interval_lookup={URI_A, URI_FOREIGN}).install(monkeypatch)
+        lookups = FakeLookups().install(monkeypatch)
         should_continue = start_callable(not_scheduled=[declared(SINK_A), declared(SINK_FOREIGN)])
         context = asset_triggered_context(
             transform_dag(),
@@ -364,7 +386,7 @@ class TestNonScheduledTriggeringEvent:
     def test_an_unreadable_scheduled_date_does_not_prevent_retention(self, monkeypatch, unreadable):
         """A foreign producer's unreadable date is treated as absent: the event
         is still retained, the interval end falls back to the run's start."""
-        lookups = FakeLookups(forbid_interval_lookup={URI_A}).install(monkeypatch)
+        lookups = FakeLookups().install(monkeypatch)
         should_continue = start_callable(not_scheduled=[declared(SINK_A)])
         context = asset_triggered_context(
             transform_dag(), {URI_A: starlake_extra(URI_A, SINK_A, scheduled_date=unreadable)}
@@ -431,7 +453,6 @@ class TestNonTriggeringPublicationLookup:
         lookups = FakeLookups(
             previous_runs=previous_runs,
             published={URI_B: b_events},
-            forbid_interval_lookup={URI_A, URI_B},
         ).install(monkeypatch)
         should_continue = start_callable(not_scheduled=[declared(SINK_A), declared(SINK_B)])
         if context is None:
@@ -588,131 +609,41 @@ class TestNonTriggeringPublicationLookup:
 
 
 # ---------------------------------------------------------------------------
-# AC 4 — scheduled datasets: regression pins (GREEN on main)
+# Scheduled datasets: shared helpers — their check is pinned in
+# test_airflow_scheduled_dataset_correlation.py (issue #151)
 # ---------------------------------------------------------------------------
 
 def _scheduled_extra(uri: str, sink: str, cron: str, scheduled_date: datetime) -> dict:
     return starlake_extra(uri, sink, cron=cron, scheduled_date=scheduled_date)
 
 
-def joined_event(event_id: int, uri: str, scheduled_date: datetime) -> DotDict:
-    event = published_event(event_id, uri, scheduled_date + timedelta(minutes=5), scheduled_date=scheduled_date)
-    event["data_interval_end"] = scheduled_date.isoformat()
+def scheduled_event(event_id: int, uri: str, scheduled_date: datetime, published_at: Optional[datetime] = None) -> DotDict:
+    """An event of a Starlake scheduled producer in the client's normalized
+    shape: it carries its tick as sl_scheduled_date, with Starlake's keys, and
+    is published a few minutes after it unless `published_at` says
+    otherwise."""
+    event = published_event(
+        event_id, uri, published_at or scheduled_date + timedelta(minutes=3), scheduled_date=scheduled_date
+    )
+    event.extra[StarlakeParameters.URI_PARAMETER.value] = uri
     return event
 
 
-class TestScheduledDatasetsUnchanged:
-    """Datasets produced by scheduled DAGs keep today's check, window for
-    window (issue #151 owns their redesign). Regression pins: GREEN on main."""
-
-    SLOT = datetime(2026, 7, 25, 6, 0, tzinfo=UTC)
-
-    def test_triggering_scheduled_dataset_on_its_boundary_is_retained_directly(self, monkeypatch):
-        lookups = FakeLookups().install(monkeypatch)
-        should_continue = start_callable(most_frequent=[declared(SINK_A, cron="0 6 * * *")])
-        context = asset_triggered_context(
-            transform_dag(), {URI_A: _scheduled_extra(URI_A, SINK_A, "0 6 * * *", self.SLOT)}
-        )
-
-        assert should_continue(start_date=STARTED_AT.isoformat(), **context) is True
-        assert pushed(context) == {DATA_INTERVAL_START: DAG_START_DATE, DATA_INTERVAL_END: self.SLOT}
-        assert lookups.event_lookups() == []
-
-    @pytest.mark.parametrize(
-        "c_cron, window, c_scheduled_date, expected",
-        [
-            pytest.param(
-                "0 6 * * *",
-                {"data_interval_end_gt": datetime(2026, 7, 24, 6, 0, tzinfo=UTC),
-                 "data_interval_end_lte": datetime(2026, 7, 25, 6, 0, tzinfo=UTC)},
-                datetime(2026, 7, 25, 6, 0, tzinfo=UTC),
-                True,
-                id="same-cron",
-            ),
-            pytest.param(
-                # same frequency, later slot: the window is capped at the anchor
-                "0 18 * * *",
-                {"data_interval_end_gte": datetime(2026, 7, 24, 18, 0, tzinfo=UTC),
-                 "data_interval_end_lte": datetime(2026, 7, 25, 6, 0, tzinfo=UTC)},
-                datetime(2026, 7, 24, 18, 0, tzinfo=UTC),
-                False,
-                id="later-slot-capped-at-the-anchor",
-            ),
-        ],
+def scheduled_lookup(uri: str, published_lte: datetime, scheduled_date_gt: datetime, scheduled_date_lte: datetime) -> tuple:
+    """The lookup of a scheduled dependency (issue #151) whose window is
+    (scheduled_date_gt, scheduled_date_lte]: its events published from one
+    window length before the window — an event dated ahead of its publication
+    is compared too — up to this run's trigger time; their own scheduled dates
+    are compared with the window afterwards."""
+    return (
+        "find_dataset_events_published",
+        {
+            "uri": uri,
+            "timestamp_lte": published_lte,
+            "timestamp_gt": scheduled_date_gt - (scheduled_date_lte - scheduled_date_gt),
+            "timestamp_gte": None,
+        },
     )
-    def test_non_triggering_scheduled_dataset_keeps_the_interval_lookup(self, monkeypatch, c_cron, window, c_scheduled_date, expected):
-        lookups = FakeLookups(joined={URI_C: [joined_event(7, URI_C, c_scheduled_date)]}).install(monkeypatch)
-        should_continue = start_callable(most_frequent=[declared(SINK_A, cron="0 6 * * *"), declared(SINK_C, cron=c_cron)])
-        context = asset_triggered_context(
-            transform_dag(), {URI_A: _scheduled_extra(URI_A, SINK_A, "0 6 * * *", self.SLOT)}
-        )
-
-        assert should_continue(start_date=STARTED_AT.isoformat(), **context) is expected
-        assert lookups.event_lookups() == [
-            ("find_dataset_events", dict(uri=URI_C, timestamp_lte=STARTED_AT, **window))
-        ]
-
-    def test_non_triggering_cron_less_dataset_under_a_data_cycle_keeps_the_interval_lookup(self, monkeypatch):
-        """A data cycle makes a cron-less dependency 'scheduled' by the cycle:
-        it keeps the cycle-range lookup."""
-        lookups = FakeLookups(
-            joined={URI_B: [joined_event(7, URI_B, datetime(2026, 7, 25, 0, 0, tzinfo=UTC))]}
-        ).install(monkeypatch)
-        should_continue = start_callable(
-            most_frequent=[declared(SINK_A, cron="0 6 * * *")],
-            not_scheduled=[declared(SINK_B)],
-            options={"data_cycle_enabled": "true", "data_cycle": "0 0 * * *"},
-        )
-        context = asset_triggered_context(
-            transform_dag(), {URI_A: _scheduled_extra(URI_A, SINK_A, "0 6 * * *", self.SLOT)}
-        )
-
-        assert should_continue(start_date=STARTED_AT.isoformat(), **context) is True
-        assert lookups.event_lookups() == [(
-            "find_dataset_events",
-            {
-                "uri": URI_B,
-                "timestamp_lte": STARTED_AT,
-                "data_interval_end_gt": datetime(2026, 7, 24, 0, 0, tzinfo=UTC),
-                "data_interval_end_lte": datetime(2026, 7, 25, 0, 0, tzinfo=UTC),
-            },
-        )]
-
-
-# ---------------------------------------------------------------------------
-# AC 5 — the previous run's data interval: regression pins (GREEN on main)
-# ---------------------------------------------------------------------------
-
-class TestPreviousDagCheckedUnchanged:
-    """The pushed interval start still comes from the previous successful
-    run's data_interval_end, with the DAG start date as fallback (issue #145).
-    A scheduled triggering dataset keeps these pins on a path main shares.
-    Regression pins: GREEN on main."""
-
-    SLOT = datetime(2026, 7, 25, 6, 0, tzinfo=UTC)
-    TS_1 = datetime(2026, 7, 24, 6, 0, tzinfo=UTC)
-
-    def _check(self, monkeypatch, previous_runs):
-        FakeLookups(previous_runs=previous_runs).install(monkeypatch)
-        should_continue = start_callable(most_frequent=[declared(SINK_A, cron="0 6 * * *")])
-        context = asset_triggered_context(
-            transform_dag(), {URI_A: _scheduled_extra(URI_A, SINK_A, "0 6 * * *", self.SLOT)}
-        )
-        return should_continue(start_date=STARTED_AT.isoformat(), **context), context
-
-    def test_previous_run_without_data_interval_falls_back_to_the_dag_start_date(self, monkeypatch):
-        previous = SimpleNamespace(dag_id="my_transform", data_interval_end=None, start_date=None)
-        verdict, context = self._check(monkeypatch, [previous])
-
-        assert verdict is True
-        assert pushed(context)[DATA_INTERVAL_START] == DAG_START_DATE
-
-    def test_previous_run_data_interval_end_starts_the_interval(self, monkeypatch):
-        previous = SimpleNamespace(dag_id="my_transform", data_interval_end=self.TS_1.isoformat(), start_date=self.TS_1.isoformat())
-        verdict, context = self._check(monkeypatch, [previous])
-
-        assert verdict is True
-        assert pushed(context)[DATA_INTERVAL_START] == self.TS_1
 
 
 # ---------------------------------------------------------------------------
@@ -734,15 +665,9 @@ class TestNoGuardRail:
         )
 
         assert should_continue(start_date=STARTED_AT.isoformat(), **context) is False
-        assert lookups.event_lookups() == [(
-            "find_dataset_events",
-            {
-                "uri": URI_A,
-                "timestamp_lte": STARTED_AT,
-                "data_interval_end_gt": datetime(2026, 7, 24, 6, 0, tzinfo=UTC),
-                "data_interval_end_lte": datetime(2026, 7, 25, 6, 0, tzinfo=UTC),
-            },
-        )]
+        assert lookups.event_lookups() == [
+            scheduled_lookup(URI_A, TRIGGERED_AT, datetime(2026, 7, 24, 6, 0, tzinfo=UTC), datetime(2026, 7, 25, 6, 0, tzinfo=UTC))
+        ]
         assert pushed(context) == {}
 
     def test_min_timedelta_between_runs_still_skips_before_any_check(self, monkeypatch):
@@ -753,7 +678,7 @@ class TestNoGuardRail:
             data_interval_end=PRODUCED_AT.isoformat(),
             start_date=(STARTED_AT - timedelta(seconds=60)).isoformat(),
         )
-        lookups = FakeLookups(previous_runs=[just_run], forbid_interval_lookup={URI_A}).install(monkeypatch)
+        lookups = FakeLookups(previous_runs=[just_run]).install(monkeypatch)
         should_continue = start_callable(not_scheduled=[declared(SINK_A)])
         context = asset_triggered_context(
             transform_dag(), {URI_A: starlake_extra(URI_A, SINK_A, scheduled_date=PRODUCED_AT)}
@@ -846,7 +771,7 @@ class TestFoundEventsOptionsRelayed:
     def _published_check(self, monkeypatch, b_events, a_extra=None, not_scheduled=None, published=None):
         published = dict(published or {})
         published.setdefault(URI_B, b_events)
-        FakeLookups(published=published, forbid_interval_lookup={URI_A, URI_B, URI_C}).install(monkeypatch)
+        FakeLookups(published=published).install(monkeypatch)
         should_continue = start_callable(not_scheduled=not_scheduled or [declared(SINK_A), declared(SINK_B)])
         context = asset_triggered_context(
             transform_dag(), {URI_A: a_extra or starlake_extra(URI_A, SINK_A, scheduled_date=PRODUCED_AT)}
@@ -857,7 +782,7 @@ class TestFoundEventsOptionsRelayed:
     def _scheduled_check(self, monkeypatch, c_events):
         """A (daily) triggered the run on its slot; C (daily) did not and is
         looked up in its window (24 July 06:00, 25 July 06:00]."""
-        FakeLookups(joined={URI_C: c_events}).install(monkeypatch)
+        FakeLookups(published={URI_C: c_events}).install(monkeypatch)
         should_continue = start_callable(most_frequent=[declared(SINK_A, cron=DAILY), declared(SINK_C, cron=DAILY)])
         context = asset_triggered_context(
             transform_dag(), {URI_A: starlake_extra(URI_A, SINK_A, cron=DAILY, scheduled_date=self.SLOT)}
@@ -875,7 +800,7 @@ class TestFoundEventsOptionsRelayed:
             published_event(1, URI_A, TRIGGERED_AT - timedelta(days=1), scheduled_date=PRODUCED_AT - timedelta(days=1)),
             a_options,
         )
-        FakeLookups(published={URI_A: [a_event]}, forbid_interval_lookup={URI_A, URI_B}).install(monkeypatch)
+        FakeLookups(published={URI_A: [a_event]}).install(monkeypatch)
         should_continue = start_callable(not_scheduled=[declared(SINK_A), declared(SINK_B)])
         context = asset_triggered_context(transform_dag(), {URI_B: b_extra})
         verdict = should_continue(start_date=STARTED_AT.isoformat(), **context)
@@ -900,7 +825,7 @@ class TestFoundEventsOptionsRelayed:
         assert type(relayed[0]) is dict and type(relayed[0][OPTIONS]) is dict and type(relayed[0][OPTIONS]["all"]) is dict
 
     def test_options_of_a_scheduled_dependency_found_in_its_window_are_pushed(self, monkeypatch):
-        c_event = with_options(joined_event(7, URI_C, self.SLOT), {"all": {"c_file_dates": "2026-07-24|2026-07-25"}}, {"all": {"c_file_dates": UNION}})
+        c_event = with_options(scheduled_event(7, URI_C, self.SLOT), {"all": {"c_file_dates": "2026-07-24|2026-07-25"}}, {"all": {"c_file_dates": UNION}})
         verdict, context = self._scheduled_check(monkeypatch, [c_event])
 
         assert verdict is True
@@ -912,13 +837,16 @@ class TestFoundEventsOptionsRelayed:
         }]
 
     def test_only_the_accepted_event_of_a_scheduled_lookup_is_relayed(self, monkeypatch):
-        """The lookup returns C's events by producing run, the latest last: the
-        latest one (26 July) is outside C's window and carries other run
-        variables; the start task walks back to the one of 25 July and relays
-        that one only."""
+        """The lookup returns C's events published since the start of its
+        window: the latest one, a replay of 24 July published after the event
+        of 25 July, carries a date outside C's window and other run variables;
+        the start task retains the one of 25 July and relays that one only."""
         c_events = [
-            with_options(joined_event(7, URI_C, self.SLOT), {"all": {"c_file_date": "2026-07-25"}}),
-            with_options(joined_event(8, URI_C, self.SLOT + timedelta(days=1)), {"all": {"c_file_date": "2026-07-26"}}),
+            with_options(scheduled_event(7, URI_C, self.SLOT), {"all": {"c_file_date": "2026-07-25"}}),
+            with_options(
+                scheduled_event(8, URI_C, self.SLOT - timedelta(days=1), published_at=self.SLOT + timedelta(minutes=4)),
+                {"all": {"c_file_date": "2026-07-24"}},
+            ),
         ]
         verdict, context = self._scheduled_check(monkeypatch, c_events)
 
@@ -1004,8 +932,8 @@ class TestFoundEventsOptionsRelayed:
         """A's triggering event is outside its window and the lookup accepts
         another event of A: A contributes only its triggering events' run
         variables, as before."""
-        a_event = with_options(joined_event(7, URI_A, self.SLOT), {"all": {"a_file_date": "2026-07-25"}})
-        FakeLookups(joined={URI_A: [a_event]}).install(monkeypatch)
+        a_event = with_options(scheduled_event(7, URI_A, self.SLOT), {"all": {"a_file_date": "2026-07-25"}})
+        FakeLookups(published={URI_A: [a_event]}).install(monkeypatch)
         should_continue = start_callable(most_frequent=[declared(SINK_A, cron=DAILY)])
         context = asset_triggered_context(
             transform_dag(),
@@ -1042,13 +970,15 @@ class TestFoundEventsOptionsRelayed:
         variables of both loads."""
         from ai.starlake.airflow import sl_options_from_events
         a_event = with_options(
-            joined_event(7, URI_A, datetime(2026, 12, 2, 6, tzinfo=UTC)), {"all": {"balances_file_date": "2026-12-02"}}
+            scheduled_event(7, URI_A, datetime(2026, 12, 2, 6, tzinfo=UTC)), {"all": {"balances_file_date": "2026-12-02"}}
         )
-        lookups = FakeLookups(joined={URI_A: [a_event]}).install(monkeypatch)
+        lookups = FakeLookups(published={URI_A: [a_event]}).install(monkeypatch)
         should_continue = start_callable(most_frequent=[declared(SINK_A, cron="0 6 * * *"), declared(SINK_B, cron="0 7 * * *")])
         b_extra = starlake_extra(URI_B, SINK_B, cron="0 7 * * *", scheduled_date=datetime(2026, 12, 2, 7, tzinfo=UTC))
         b_extra[OPTIONS] = {"all": {"contracts_file_date": "2026-12-02"}}
-        context = asset_triggered_context(transform_dag(), {URI_B: b_extra})
+        context = asset_triggered_context(
+            transform_dag(), {URI_B: b_extra}, dag_run=SimpleNamespace(run_after=datetime(2026, 12, 2, 7, 4, tzinfo=UTC))
+        )
 
         assert should_continue(start_date=datetime(2026, 12, 2, 7, 5, tzinfo=UTC).isoformat(), **context) is True
         assert [lookup[1]["uri"] for lookup in lookups.event_lookups()] == [URI_A]
@@ -1068,8 +998,8 @@ class TestFoundEventsOptionsRelayed:
         the tasks."""
         from ai.starlake.airflow import sl_options_from_events
         a_loaded = self.SLOT - timedelta(days=1)
-        a_event = with_options(joined_event(7, URI_A, a_loaded), {"all": {"a_file_date": "2026-07-24"}})
-        lookups = FakeLookups(joined={URI_A: [a_event]}).install(monkeypatch)
+        a_event = with_options(scheduled_event(7, URI_A, a_loaded), {"all": {"a_file_date": "2026-07-24"}})
+        lookups = FakeLookups(published={URI_A: [a_event]}).install(monkeypatch)
         should_continue = start_callable(
             most_frequent=[declared(SINK_A, cron=DAILY, freshness=12 * 3600), declared(SINK_B, cron=DAILY)],
             options={"data_cycle_enabled": "true"},
@@ -1080,16 +1010,8 @@ class TestFoundEventsOptionsRelayed:
         context = asset_triggered_context(transform_dag(), {URI_B: b_extra})
 
         assert should_continue(start_date=STARTED_AT.isoformat(), **context) is True
-        # A's window starts 12 hours earlier; its upper bound is capped at the anchor
-        assert lookups.event_lookups() == [(
-            "find_dataset_events",
-            {
-                "uri": URI_A,
-                "timestamp_lte": STARTED_AT,
-                "data_interval_end_gte": a_loaded - timedelta(hours=12),
-                "data_interval_end_lte": self.SLOT,
-            },
-        )]
+        # A's window starts 12 hours earlier
+        assert lookups.event_lookups() == [scheduled_lookup(URI_A, TRIGGERED_AT, a_loaded - timedelta(hours=12), self.SLOT + timedelta(hours=12))]
         assert pushed(context)[found_options_key()] == [
             {"uri": URI_A, "event_id": 7, OPTIONS: {"all": {"a_file_date": "2026-07-24"}}, OPTIONS_MERGE: None}
         ]

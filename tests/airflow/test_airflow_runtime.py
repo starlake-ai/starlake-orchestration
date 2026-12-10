@@ -39,7 +39,7 @@ Prerequisites: Apache Airflow 2.x or 3.x, Starlake CLI, Java 17+.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -581,3 +581,199 @@ class TestConnectionEndToEnd:
             assert customers == 7, f"Expected 7 customers, got {customers}"
         finally:
             conn.close()
+
+
+# ===================================================================
+# TestScheduledDependencyCorrelation (issue #151)
+# ===================================================================
+
+@pytest.mark.skipif(
+    SUPPORTS_ASSETS,
+    reason="on Airflow 3 the start task reads the metadata through the REST API, which dag.test() does not serve",
+)
+class TestScheduledDependencyCorrelation:
+    """Issue #151, end to end on the Airflow 2 metadata database: the transform's
+    start task finds the events the load DAGs published through Starflow on
+    their own ``sl_scheduled_date``, never on their producing runs.
+
+    The daily load DAG published customers and products with the day's tick
+    (00:00), the hourly one orders with the hour's tick. A transform run
+    triggered by orders looks customers and products up in the daily window
+    that ends on the day's tick, among the events published up to its trigger
+    time."""
+
+    TRANSFORM_DAG_ID = "airflow_kpi_tasks"
+
+    def _transform(self, transform_pipelines_loaded):
+        pls, _, _ = transform_pipelines_loaded
+        return next(p for p in pls if p.dag.dag_id == self.TRANSFORM_DAG_ID)
+
+    def _published(self, session):
+        """The per-table events of the load runs, by URI."""
+        from airflow.models.dataset import DatasetEvent, DatasetModel
+
+        uris = {model.id: model.uri for model in session.query(DatasetModel).all()}
+        events = {}
+        for event in session.query(DatasetEvent).order_by(DatasetEvent.timestamp).all():
+            if uris[event.dataset_id].startswith("starbake_"):
+                events[uris[event.dataset_id]] = event
+        assert set(events) == {"starbake_customers", "starbake_products", "starbake_orders"}, events
+        # Airflow 2.5.3's dag.test() creates its run without a data interval,
+        # and create_dagrun() then infers the AUTOMATED one, (logical date,
+        # next tick]: the load runs publish their NEXT tick, tomorrow's for the
+        # daily tables, which no run triggered today looks up. A run triggered
+        # from the UI, the REST API or a TriggerDagRunOperator gets the manual
+        # interval, which ends on the last tick as a scheduled run's does, and
+        # so does dag.test() on the later versions. Only that cause skips: an
+        # event dated ahead by a run given the manual interval fails the test.
+        from airflow.models import DagRun
+
+        runs = [
+            session.query(DagRun).filter(DagRun.dag_id == event.source_dag_id, DagRun.run_id == event.source_run_id).one()
+            for event in events.values()
+        ]
+        if all(run.data_interval_start == run.execution_date < run.data_interval_end for run in runs):
+            pytest.skip(
+                "dag.test() gave the load runs the automated data interval (logical date, next tick]: "
+                f"their events carry the next tick, after the logical date {EXECUTION_DATE.isoformat()}"
+            )
+        return events
+
+    def _start(self, pipeline, triggering_event, triggered_at):
+        """The start task's verdict and the XComs it pushed, for a run
+        triggered at `triggered_at` by `triggering_event`."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from airflow.models.dataset import DatasetModel
+        from airflow.utils.session import create_session
+
+        with create_session() as session:
+            uri = session.query(DatasetModel).get(triggering_event.dataset_id).uri
+        task_instance = MagicMock()
+        task_instance.get_template_context.return_value = {"triggering_dataset_events": {uri: [triggering_event]}}
+        context = {
+            "task_instance": task_instance,
+            "ti": task_instance,
+            "dag": pipeline.dag,
+            "dag_run": SimpleNamespace(execution_date=triggered_at, run_id=f"dataset_triggered__{triggered_at.isoformat()}"),
+        }
+        should_continue = pipeline.dag.get_task("start").python_callable
+        verdict = should_continue(start_date=(triggered_at + timedelta(seconds=20)).isoformat(), **context)
+        # the interval read back as sl_dates reads it (issue #171)
+        from tests.airflow.dataset_compat import read_back_interval
+
+        pushed = read_back_interval({call.kwargs["key"]: call.kwargs["value"] for call in task_instance.xcom_push.call_args_list})
+        return verdict, pushed
+
+    @staticmethod
+    def _scheduled_date(event):
+        from dateutil import parser
+
+        return parser.parse(event.extra["sl_scheduled_date"]).astimezone(timezone.utc)
+
+    def test_the_run_triggered_by_orders_finds_the_daily_loads(self, runtime_dags, executed_load_dags, transform_pipelines_loaded):
+        from ai.starlake.common import StarlakeParameters
+        from airflow.utils.session import create_session
+
+        dags_dir, _, _ = runtime_dags
+        _, _, env = executed_load_dags
+        orig = set_env(_runtime_env(env, dags_dir))
+        try:
+            pipeline = self._transform(transform_pipelines_loaded)
+            with create_session() as session:
+                events = self._published(session)
+                session.expunge_all()
+            orders = events["starbake_orders"]
+            assert self._scheduled_date(events["starbake_customers"]) == self._scheduled_date(events["starbake_products"])
+
+            verdict, pushed = self._start(pipeline, orders, datetime.now(timezone.utc))
+
+            assert verdict is True
+            assert pushed[StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value] == self._scheduled_date(orders)
+        finally:
+            restore_env(orig)
+
+    def test_the_trigger_time_bounds_the_lookup_to_the_microsecond(self, runtime_dags, executed_load_dags, transform_pipelines_loaded):
+        """The metadata database compares the publication timestamps to the
+        microsecond: the daily table published last (the load tasks run in
+        either order) is found by a run triggered at its publication instant,
+        not by one triggered a microsecond earlier. (The trigger time precedes
+        orders' own event here only to fall between the daily publications;
+        the triggering event comes from the run's context.)"""
+        from airflow.utils.session import create_session
+
+        dags_dir, _, _ = runtime_dags
+        _, _, env = executed_load_dags
+        orig = set_env(_runtime_env(env, dags_dir))
+        try:
+            pipeline = self._transform(transform_pipelines_loaded)
+            with create_session() as session:
+                events = self._published(session)
+                session.expunge_all()
+            first, last = sorted((events["starbake_customers"], events["starbake_products"]), key=lambda event: event.timestamp)
+            assert first.timestamp < last.timestamp
+
+            at_publication, _ = self._start(pipeline, events["starbake_orders"], last.timestamp)
+            just_before, pushed = self._start(pipeline, events["starbake_orders"], last.timestamp - timedelta(microseconds=1))
+
+            assert at_publication is True
+            assert just_before is False
+            assert pushed == {}
+        finally:
+            restore_env(orig)
+
+    def test_the_interval_starts_where_the_previous_run_ended(self, runtime_dags, executed_load_dags, transform_pipelines_loaded):
+        """A previous successful run of the transform, triggered half an hour
+        before orders' tick, pushed the previous hour's tick as its interval
+        end: that XCom, read from the metadata database, starts the interval,
+        not the run's data interval end."""
+        from ai.starlake.common import StarlakeParameters
+        from airflow.models.xcom import XCom
+        from airflow.utils.session import create_session
+        from airflow.utils.state import DagRunState
+        from airflow.utils.types import DagRunType
+
+        dags_dir, _, _ = runtime_dags
+        _, _, env = executed_load_dags
+        orig = set_env(_runtime_env(env, dags_dir))
+        pipeline = self._transform(transform_pipelines_loaded)
+        previous_run_id = None
+        try:
+            with create_session() as session:
+                events = self._published(session)
+                session.expunge_all()
+            orders = events["starbake_orders"]
+            tick = self._scheduled_date(orders)
+            previous_triggered_at = tick - timedelta(minutes=30)
+            previous_checked_end = tick - timedelta(hours=1)
+            previous_run_id = f"dataset_triggered__{previous_triggered_at.isoformat()}"
+            pipeline.dag.create_dagrun(
+                run_id=previous_run_id,
+                run_type=DagRunType.DATASET_TRIGGERED,
+                execution_date=previous_triggered_at,
+                data_interval=(previous_triggered_at, previous_triggered_at),
+                state=DagRunState.SUCCESS,
+                external_trigger=False,
+            )
+            XCom.set(
+                key=StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value,
+                value=previous_checked_end,
+                task_id="start",
+                dag_id=self.TRANSFORM_DAG_ID,
+                run_id=previous_run_id,
+            )
+
+            verdict, pushed = self._start(pipeline, orders, datetime.now(timezone.utc))
+
+            assert verdict is True
+            assert pushed[StarlakeParameters.DATA_INTERVAL_START_PARAMETER.value] == previous_checked_end
+            assert pushed[StarlakeParameters.DATA_INTERVAL_END_PARAMETER.value] == tick
+        finally:
+            if previous_run_id:
+                from airflow.models import DagRun
+
+                with create_session() as session:
+                    session.query(XCom).filter(XCom.dag_id == self.TRANSFORM_DAG_ID, XCom.run_id == previous_run_id).delete()
+                    session.query(DagRun).filter(DagRun.dag_id == self.TRANSFORM_DAG_ID, DagRun.run_id == previous_run_id).delete()
+            restore_env(orig)

@@ -22,6 +22,7 @@ names from a single place.
 """
 
 import functools
+from typing import Any
 
 import airflow
 
@@ -128,9 +129,13 @@ __all__ = [
     "supports_bash_retry_exit_code",
     "supports_assets",
     "api_prefix",
+    "xcom_stores_datetimes",
+    "xcom_datetime",
+    "datetime_from_xcom",
     "install_dataset_extra_forwarding",
     "ti_xcom_pull",
     "ti_xcom_push",
+    "xcom_pull_from_run",
     "get_variable",
 ]
 
@@ -151,6 +156,24 @@ def ti_xcom_pull(context, **kwargs):
     is what the Airflow 2 operator method delegated to.
     """
     return context["ti"].xcom_pull(**kwargs)
+
+
+def xcom_pull_from_run(context, dag_id: str, run_id: str, task_id: str, key: str):
+    """The XCom ``key`` pushed by ``task_id`` in ANOTHER run, ``run_id``, of
+    ``dag_id``, deserialized; None when there is none.
+
+    Airflow 3: the task instance of the context pulls it through the Task SDK
+    (``xcom_pull(run_id=...)``), the only metadata access a task has there.
+    Airflow 2: ``TaskInstance.xcom_pull`` only reads its own run, so the XCom
+    is read from the metadata database, which Airflow 2 tasks always reach,
+    through ``XCom.get_one`` (the XCom backend deserializes it, as for any
+    pull).
+    """
+    if supports_assets():
+        ti = context.get("ti") or context.get("task_instance")
+        return ti.xcom_pull(task_ids=task_id, dag_id=dag_id, key=key, run_id=run_id)
+    from airflow.models.xcom import XCom
+    return XCom.get_one(run_id=run_id, dag_id=dag_id, task_id=task_id, key=key)
 
 
 def get_variable(key, default=None, **kwargs):
@@ -204,6 +227,44 @@ def supports_assets() -> bool:
 def api_prefix() -> str:
     """REST API prefix: /api/v1 on Airflow 2.x, /api/v2 on Airflow 3.x."""
     return "/api/v2" if supports_assets() else "/api/v1"
+
+
+def xcom_stores_datetimes() -> bool:
+    """Whether the default XCom backend stores a datetime. From Airflow 2.6
+    its JSON encoder delegates to serde, which serializes datetimes; before,
+    it rejects a datetime, unless XCom pickling stores the value pickled
+    (issue #171)."""
+    if airflow_version() >= parse("2.6.0"):
+        return True
+    from airflow.configuration import conf
+    return conf.getboolean("core", "enable_xcom_pickling", fallback=False)
+
+
+def xcom_datetime(value: Any) -> Any:
+    """A datetime as an XCom value the running Airflow can store: the datetime
+    itself where the XCom backend stores datetimes, its ISO 8601 string
+    otherwise (Airflow 2.5 without XCom pickling, issue #171), an offset-less
+    datetime being written as UTC, as the readers read an offset-less value.
+    Any other value is returned unchanged. :func:`datetime_from_xcom` reads
+    both shapes back."""
+    from datetime import datetime, timezone
+    if isinstance(value, datetime) and not xcom_stores_datetimes():
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.isoformat()
+    return value
+
+
+def datetime_from_xcom(value: Any) -> Any:
+    """The datetime an XCom pushed through :func:`xcom_datetime` holds: the
+    value itself, or the datetime its ISO 8601 string encodes, with the offset
+    it was written with (``datetime.fromisoformat``, the inverse of the
+    ``isoformat`` that wrote it; any other string raises ``ValueError``). A
+    value that is neither a string nor a datetime is returned unchanged."""
+    if isinstance(value, str):
+        from datetime import datetime
+        return datetime.fromisoformat(value)
+    return value
 
 
 def install_dataset_extra_forwarding() -> bool:

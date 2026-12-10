@@ -54,9 +54,10 @@ from tests.airflow.test_airflow_dataset_check_event_first import (
     asset_triggered_context,
     declared,
     found_options_key,
-    joined_event,
     pulling,
     pushed,
+    scheduled_event,
+    scheduled_lookup,
     starlake_extra,
     start_callable,
     transform_dag,
@@ -73,16 +74,18 @@ def at(*args) -> datetime:
     return datetime(*args, tzinfo=UTC)
 
 
-def check(monkeypatch, triggering, joined=None, declared_datasets=None, options=None, started_at=None, freshness=None, default_data_cycle=None, event_freshness=None):
+def check(monkeypatch, triggering, published=None, declared_datasets=None, options=None, started_at=None, freshness=None, default_data_cycle=None, event_freshness=None):
     """The start task's verdict for a run triggered by `triggering`
-    ({uri: scheduled date}), the dependencies A and B being declared with the
-    monthly-delivery cron unless `declared_datasets` says otherwise, and
-    `freshness` ({sink: seconds}) declared by the transform DAG, and
-    `event_freshness` ({uri: seconds}) published by the triggering events."""
+    ({uri: scheduled date}) at `started_at` (its trigger time and start date),
+    the dependencies A and B being declared with the monthly-delivery cron
+    unless `declared_datasets` says otherwise, `published` ({uri: events})
+    the events the lookups may find, `freshness` ({sink: seconds}) declared by
+    the transform DAG, and `event_freshness` ({uri: seconds}) published by the
+    triggering events."""
     freshness = freshness or {}
     event_freshness = event_freshness or {}
     sinks = {URI_A: SINK_A, URI_B: SINK_B, URI_C: SINK_C}
-    lookups = FakeLookups(joined=joined or {}).install(monkeypatch)
+    lookups = FakeLookups(published=published or {}).install(monkeypatch)
     if declared_datasets is None:
         declared_datasets = [
             declared(SINK_A, cron=MONTHLY_DELIVERY, freshness=freshness.get(SINK_A, 0)),
@@ -92,18 +95,14 @@ def check(monkeypatch, triggering, joined=None, declared_datasets=None, options=
     extras = {uri: starlake_extra(uri, sinks[uri], cron=crons_of(declared_datasets)[uri], scheduled_date=date) for uri, date in triggering.items()}
     for uri, seconds in event_freshness.items():
         extras[uri][StarlakeParameters.FRESHNESS_PARAMETER.value] = seconds
-    context = asset_triggered_context(transform_dag(), extras)
     started_at = started_at or max(triggering.values()).replace(hour=7)
+    context = asset_triggered_context(transform_dag(), extras, dag_run=SimpleNamespace(run_after=started_at))
     verdict = should_continue(start_date=started_at.isoformat(), **context)
     return verdict, context, lookups
 
 
 def crons_of(declared_datasets) -> dict:
     return {dataset.uri: dataset.cron for dataset in declared_datasets}
-
-
-def interval_lookup(uri, started_at, gt, lte) -> tuple:
-    return ("find_dataset_events", {"uri": uri, "timestamp_lte": started_at, "data_interval_end_gt": gt, "data_interval_end_lte": lte})
 
 
 class TestDataCycleWindow:
@@ -113,11 +112,11 @@ class TestDataCycleWindow:
         1 December. A fires in every period of the monthly cycle: its events
         are admitted within (1 December 00:00, 2 December 06:00]."""
         verdict, context, lookups = check(
-            monkeypatch, {URI_B: at(2026, 12, 2, 6)}, joined={URI_A: [joined_event(7, URI_A, at(2026, 12, 1, 6))]}, options=MONTHLY
+            monkeypatch, {URI_B: at(2026, 12, 2, 6)}, published={URI_A: [scheduled_event(7, URI_A, at(2026, 12, 1, 6))]}, options=MONTHLY
         )
 
         assert verdict is True
-        assert lookups.event_lookups() == [interval_lookup(URI_A, at(2026, 12, 2, 7), at(2026, 12, 1), at(2026, 12, 2, 6))]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_A, at(2026, 12, 2, 7), at(2026, 12, 1), at(2026, 12, 2, 6))]
         assert pushed(context)[DATA_INTERVAL_END] == at(2026, 12, 2, 6)
 
     @pytest.mark.parametrize("b_freshness", [0, TWO_DAYS, 31 * 24 * 3600])
@@ -130,14 +129,14 @@ class TestDataCycleWindow:
         verdict, context, lookups = check(
             monkeypatch,
             {URI_A: at(2026, 12, 1, 6)},
-            joined={URI_B: [joined_event(7, URI_B, at(2026, 11, 2, 6))]},
+            published={URI_B: [scheduled_event(7, URI_B, at(2026, 11, 2, 6))]},
             options=MONTHLY,
             freshness={SINK_B: b_freshness},
             event_freshness={URI_A: b_freshness},
         )
 
         assert verdict is False
-        assert lookups.event_lookups() == [interval_lookup(URI_B, at(2026, 12, 1, 7), at(2026, 12, 1), at(2026, 12, 1, 6))]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_B, at(2026, 12, 1, 7), at(2026, 12, 1), at(2026, 12, 1, 6))]
         assert pushed(context) == {}
 
     def test_a_late_file_of_a_previous_cycle_catches_up_with_the_other_table(self, monkeypatch):
@@ -149,13 +148,13 @@ class TestDataCycleWindow:
         verdict, context, lookups = check(
             monkeypatch,
             {URI_B: at(2026, 10, 2, 6)},
-            joined={URI_A: [joined_event(7, URI_A, at(2026, 10, 1, 6))]},
+            published={URI_A: [scheduled_event(7, URI_A, at(2026, 10, 1, 6))]},
             options=MONTHLY,
             started_at=started_at,
         )
 
         assert verdict is True
-        assert lookups.event_lookups() == [interval_lookup(URI_A, started_at, at(2026, 10, 1), at(2026, 10, 2, 6))]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_A, started_at, at(2026, 10, 1), at(2026, 10, 2, 6))]
         assert pushed(context)[DATA_INTERVAL_END] == at(2026, 10, 2, 6)
 
     def test_both_attempts_coalesced_in_one_run_are_accepted(self, monkeypatch):
@@ -174,13 +173,13 @@ class TestDataCycleWindow:
         verdict, _, lookups = check(
             monkeypatch,
             {URI_A: at(2026, 12, 2, 6)},
-            joined={URI_C: [joined_event(7, URI_C, at(2026, 1, 2, 6))]},
+            published={URI_C: [scheduled_event(7, URI_C, at(2026, 1, 2, 6))]},
             declared_datasets=declared_datasets,
             options=MONTHLY,
         )
 
         assert verdict is True
-        assert lookups.event_lookups() == [interval_lookup(URI_C, at(2026, 12, 2, 7), at(2025, 1, 2, 6), at(2026, 1, 2, 6))]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_C, at(2026, 12, 2, 7), at(2025, 1, 2, 6), at(2026, 1, 2, 6))]
 
     @pytest.mark.parametrize(
         "anchor, c_event, expected",
@@ -200,13 +199,13 @@ class TestDataCycleWindow:
         verdict, _, lookups = check(
             monkeypatch,
             {URI_A: anchor},
-            joined={URI_C: [joined_event(7, URI_C, c_event)]},
+            published={URI_C: [scheduled_event(7, URI_C, c_event)]},
             declared_datasets=declared_datasets,
             options=MONTHLY,
         )
 
         assert verdict is expected
-        assert lookups.event_lookups() == [interval_lookup(URI_C, anchor.replace(hour=7), at(2026, 12, 1), anchor)]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_C, anchor.replace(hour=7), at(2026, 12, 1), anchor)]
 
     def test_a_dependency_firing_only_on_the_cycle_ticks_keeps_its_own_window(self, monkeypatch):
         """A daily load at midnight (C) and one at 06:00 (A), with a declared
@@ -219,13 +218,13 @@ class TestDataCycleWindow:
         verdict, _, lookups = check(
             monkeypatch,
             {URI_A: at(2026, 12, 2, 6)},
-            joined={URI_C: [joined_event(7, URI_C, at(2026, 12, 2))]},
+            published={URI_C: [scheduled_event(7, URI_C, at(2026, 12, 2))]},
             declared_datasets=declared_datasets,
             options={"data_cycle_enabled": "true", "data_cycle": "daily"},
         )
 
         assert verdict is True
-        assert lookups.event_lookups() == [interval_lookup(URI_C, at(2026, 12, 2, 7), at(2026, 12, 1), at(2026, 12, 2))]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_C, at(2026, 12, 2, 7), at(2026, 12, 1), at(2026, 12, 2))]
 
     def test_the_default_data_cycle_keeps_the_dataset_windows(self, monkeypatch):
         """Daily loads at 06:00 (A) and 07:00 (B), with the data cycle enabled
@@ -238,7 +237,7 @@ class TestDataCycleWindow:
         verdict, _, lookups = check(
             monkeypatch,
             {URI_B: at(2026, 12, 2, 7)},
-            joined={URI_A: [joined_event(7, URI_A, at(2026, 12, 2, 6))]},
+            published={URI_A: [scheduled_event(7, URI_A, at(2026, 12, 2, 6))]},
             declared_datasets=declared_datasets,
             options={"data_cycle_enabled": "true"},
             default_data_cycle="0 6 * * *",
@@ -246,7 +245,7 @@ class TestDataCycleWindow:
         )
 
         assert verdict is True
-        assert lookups.event_lookups() == [interval_lookup(URI_A, at(2026, 12, 2, 8), at(2026, 12, 1, 6), at(2026, 12, 2, 6))]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_A, at(2026, 12, 2, 8), at(2026, 12, 1, 6), at(2026, 12, 2, 6))]
 
     @pytest.mark.parametrize(
         "options, default_data_cycle",
@@ -288,11 +287,11 @@ class TestDataCycleWindow:
         """The tick-by-tick window (1 December 06:00, 2 December 06:00] still
         refuses A's event of 1 December."""
         verdict, _, lookups = check(
-            monkeypatch, {URI_B: at(2026, 12, 2, 6)}, joined={URI_A: [joined_event(7, URI_A, at(2026, 12, 1, 6))]}, options=options
+            monkeypatch, {URI_B: at(2026, 12, 2, 6)}, published={URI_A: [scheduled_event(7, URI_A, at(2026, 12, 1, 6))]}, options=options
         )
 
         assert verdict is False
-        assert lookups.event_lookups() == [interval_lookup(URI_A, at(2026, 12, 2, 7), at(2026, 12, 1, 6), at(2026, 12, 2, 6))]
+        assert lookups.event_lookups() == [scheduled_lookup(URI_A, at(2026, 12, 2, 7), at(2026, 12, 1, 6), at(2026, 12, 2, 6))]
 
     @pytest.mark.parametrize("month", range(1, 13))
     def test_the_verdicts_do_not_depend_on_the_month_the_start_task_runs_in(self, monkeypatch, month):
@@ -317,14 +316,14 @@ class TestDataCycleWindow:
         accepted, _, _ = check(
             monkeypatch,
             {URI_B: at(2026, 12, 2, 6)},
-            joined={URI_A: [joined_event(7, URI_A, at(2026, 12, 1, 6))]},
+            published={URI_A: [scheduled_event(7, URI_A, at(2026, 12, 1, 6))]},
             options=MONTHLY,
             freshness={SINK_A: TWO_DAYS},
         )
         refused, _, _ = check(
             monkeypatch,
             {URI_A: at(2026, 12, 1, 6)},
-            joined={URI_B: [joined_event(7, URI_B, at(2026, 11, 2, 6))]},
+            published={URI_B: [scheduled_event(7, URI_B, at(2026, 11, 2, 6))]},
             options=MONTHLY,
             freshness={SINK_B: TWO_DAYS},
         )
@@ -335,14 +334,14 @@ class TestDataCycleWindow:
         """With the event of 1 December accepted, the tasks of the run
         triggered on 2 December receive the run variables of both loads."""
         from ai.starlake.airflow import sl_options_from_events
-        a_event = with_options(joined_event(7, URI_A, at(2026, 12, 1, 6)), {"all": {"a_file_date": "2026-12-01"}})
-        FakeLookups(joined={URI_A: [a_event]}).install(monkeypatch)
+        a_event = with_options(scheduled_event(7, URI_A, at(2026, 12, 1, 6)), {"all": {"a_file_date": "2026-12-01"}})
+        FakeLookups(published={URI_A: [a_event]}).install(monkeypatch)
         should_continue = start_callable(
             most_frequent=[declared(SINK_A, cron=MONTHLY_DELIVERY), declared(SINK_B, cron=MONTHLY_DELIVERY)], options=MONTHLY
         )
         b_extra = starlake_extra(URI_B, SINK_B, cron=MONTHLY_DELIVERY, scheduled_date=at(2026, 12, 2, 6))
         b_extra[OPTIONS] = {"all": {"b_file_date": "2026-12-02"}}
-        context = asset_triggered_context(transform_dag(), {URI_B: b_extra})
+        context = asset_triggered_context(transform_dag(), {URI_B: b_extra}, dag_run=SimpleNamespace(run_after=at(2026, 12, 2, 7)))
 
         assert should_continue(start_date=at(2026, 12, 2, 7).isoformat(), **context) is True
         assert pushed(context)[found_options_key()][0]["uri"] == URI_A

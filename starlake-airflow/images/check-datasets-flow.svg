@@ -33,7 +33,7 @@
 
   <rect x="30" y="72" width="320" height="46" class="box db"/>
   <text x="190" y="90" text-anchor="middle" class="label">find_previous_dag_runs(before)</text>
-  <text x="190" y="106" text-anchor="middle" class="detail">→ previous_dag_checked (its data_interval_end)</text>
+  <text x="190" y="106" text-anchor="middle" class="detail">→ previous_dag_checked (greatest pushed interval end)</text>
 
   <rect x="400" y="72" width="320" height="46" class="box db"/>
   <text x="560" y="90" text-anchor="middle" class="label">find_previous_dag_runs(at_or_before)</text>
@@ -79,8 +79,8 @@
   <text x="50" y="614" class="detail">2. Adjust by previous_dag_checked (data_cycle)</text>
   <text x="50" y="630" class="detail">3. Extend by ±freshness if beyond_data_cycle</text>
   <text x="50" y="648" class="detail">4. Check the triggering event's date in range</text>
-  <text x="50" y="666" class="detail">5. If not found: find_dataset_events</text>
-  <text x="60" y="680" class="detail">(producing run's data_interval_end window)</text>
+  <text x="50" y="666" class="detail">5. Else the events published up to U, compared on</text>
+  <text x="60" y="680" class="detail">their own date: the greatest in (min, max]</text>
   <text x="50" y="698" class="detail">6. If still not found → missing_datasets</text>
 
   <!-- Non-scheduled branch -->
@@ -97,8 +97,8 @@
 
   <!-- Lookup boxes -->
   <rect x="30" y="732" width="340" height="44" class="box db"/>
-  <text x="200" y="750" text-anchor="middle" class="label">DatasetEvent ⋈ DagRun ⋈ DatasetModel</text>
-  <text x="200" y="766" text-anchor="middle" class="detail">window on the producing run's data_interval_end</text>
+  <text x="200" y="750" text-anchor="middle" class="label">DatasetEvent ⋈ DatasetModel</text>
+  <text x="200" y="766" text-anchor="middle" class="detail">timestamp window, then the event's own sl_scheduled_date</text>
 
   <rect x="390" y="732" width="340" height="44" class="box db"/>
   <text x="560" y="750" text-anchor="middle" class="label">DatasetEvent ⋈ DatasetModel</text>

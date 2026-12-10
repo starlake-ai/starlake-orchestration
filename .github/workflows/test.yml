@@ -25,9 +25,14 @@ concurrency:
 env:
   JAVA_VERSION: 17
   PYTHON_VERSION: "3.11"
-  SL_VERSION: "1.5.16"
-  # Secondary CLI for the NFR7 version-tolerance test (orchestration leg only).
-  SL_VERSION_SECONDARY: "1.5.15"
+  # From 1.7.10 the CLI setup downloads its Spark runtime from the Starflow
+  # GitHub release, checked against the SHA-512 Apache publishes
+  # (starlake-ai/starflow#1974). Older setups download it from the Apache
+  # mirrors, which can hang until the job timeout on a cache miss.
+  SL_VERSION: "1.7.13"
+  # Secondary CLI for the NFR7 version-tolerance test (orchestration leg only),
+  # 1.7.10 or later for the same reason.
+  SL_VERSION_SECONDARY: "1.7.12"
   SL_ENV: DUCKDB
   # ---------------------------------------------------------------------
   # SINGLE EDIT POINT for the test matrix: one JSON object per leg.
