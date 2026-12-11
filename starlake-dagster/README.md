@@ -248,9 +248,17 @@ class DagsterLogicalDatetimeConfig(Config):
 
 | field                       | type          | description                                                    |
 | --------------------------- | ------------- | -------------------------------------------------------------- |
-| logical_datetime            | Optional[str] | the logical datetime for the current run                       |
+| logical_datetime            | Optional[str] | the logical datetime for the current run, rounded to the tick of the dataset's cron at or before it; ignored if the run has a partition (see [Scheduled date of a run](#scheduled-date-of-a-run)) |
 | previous_logical_datetime   | Optional[str] | the logical datetime of the previous run (for incremental)     |
 | dry_run                     | bool          | if True, skip actual execution and log the command instead     |
+
+### Scheduled date of a run
+
+Since 0.5.12 ([#172](https://github.com/starlake-ai/starlake-orchestration/issues/172)), a load or a transform that runs without a partition is dated by the **tick of its cron at or before** its date, as on Airflow and Snowflake: a table scheduled `0 6 * * *` and loaded from the UI at 07:30, or given `logical_datetime: 2026-12-02T13:00:00+0000`, is dated 06:00. Its materialization and its `--scheduledDate` both carry that date, so the pipelines that depend on it find it. The run of a schedule is dated by the tick it was launched for, however late it starts. A partition is the scheduled date itself and is kept as is; a table without a cron keeps the date of its run.
+
+A load launched **before** its tick belongs to the previous one: at 05:30, the table above is dated the day before. To load the files of the day ahead of time, give the run its partition (the `dagster/partition` tag, e.g. `2026-12-02T06:00:00+0000`).
+
+The ticks are those of the `timezone` option (`UTC` by default): the pipelines that produce and consume a table must declare the same one.
 
 ## StarlakeDagsterUtils
 
@@ -278,7 +286,8 @@ StarlakeDagsterUtils.unquote_datetime("2024-01-15T10.30.00_00.00")
 | ----------------------- | ----------------------------------------------------------------------------------------------- |
 | `quote_datetime`        | Encode a datetime string for use as a partition key                                             |
 | `unquote_datetime`      | Decode a partition key back to a datetime string                                                |
-| `get_logical_datetime`  | Resolve the logical datetime from partition key, config, or run launch time                     |
+| `get_logical_datetime`  | Resolve the logical datetime from partition key, config, schedule tick, or run launch time      |
+| `get_scheduled_date`    | Round a date to the tick of a cron at or before it                                              |
 | `get_asset`             | Get an `AssetKey` for a dataset, refreshed with the logical datetime                            |
 | `get_materialization`   | Create an `AssetMaterialization` with metadata (uri, cron, freshness, scheduled_date, dry_run)  |
 | `get_materializations`  | Batch version of `get_materialization` for multiple datasets                                    |

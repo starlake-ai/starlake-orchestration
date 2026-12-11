@@ -137,7 +137,7 @@ class StarlakeDagsterFargateJob(StarlakeDagsterJob):
             tmp_arguments = []
             tmp_arguments.append("--scheduledDate")
             from ai.starlake.common import sl_timestamp_format
-            logical_datetime: str = StarlakeDagsterUtils.get_logical_datetime(context, config).strftime(sl_timestamp_format)
+            logical_datetime: str = StarlakeDagsterUtils.get_logical_datetime(context, config, dataset=dataset, timezone=self.timezone).strftime(sl_timestamp_format)
             # UNQUOTED (issue #113, mirrors Airflow #99/#101): the arguments
             # ship as a JSON array into ECS containerOverrides — no shell
             # ever consumes quotes on this path, and sl_timestamp_format is
@@ -326,7 +326,7 @@ class StarlakeDagsterFargateJob(StarlakeDagsterJob):
                 for asset in attempt_assets:
                     yield AssetMaterialization(asset_key=asset.path, description=kwargs.get("description", f"Starlake command {command} execution succeeded"))
                 if dataset:
-                    yield StarlakeDagsterUtils.get_materialization(context, config, dataset, extra=extra, **kwargs)
+                    yield StarlakeDagsterUtils.get_materialization(context, config, dataset, timezone=self.timezone, extra=extra, **kwargs)
 
                 yield Output(value=output, output_name=out)
 

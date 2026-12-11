@@ -670,9 +670,11 @@ class DagsterPipeline(AbstractPipeline[JobDefinition, OpDefinition, GraphDefinit
             else:
                 from dateutil import parser
                 try:
-                    partition = StarlakeDagsterUtils.unquote_datetime(partition_date)
+                    # the scheduled date of a materialization reported by
+                    # something else than starlake may be a text
+                    partition = StarlakeDagsterUtils.unquote_datetime(str(getattr(partition_date, 'value', partition_date)))
                     return parser.isoparse(partition).astimezone(pytz.timezone('UTC'))
-                except ValueError:
+                except (ValueError, OverflowError):
                     print(f"Invalid partition date {partition_date} for event {mat.asset_key.to_user_string()}")
                     return None
         else:
@@ -689,7 +691,7 @@ class DagsterPipeline(AbstractPipeline[JobDefinition, OpDefinition, GraphDefinit
                 print(f"Partition {partition} found for event {event.asset_key.to_user_string()} with id {event.storage_id}")
                 # Attempt to parse the partition key as a datetime
                 return parser.isoparse(partition).astimezone(pytz.timezone('UTC'))
-            except ValueError:
+            except (ValueError, OverflowError):
                 print(f"Invalid partition key: {partition} for event {event.asset_key.to_user_string()} with id {event.storage_id}")
                 partition = None
         if not partition:
@@ -785,6 +787,39 @@ class DagsterPipeline(AbstractPipeline[JobDefinition, OpDefinition, GraphDefinit
             if scheduled_datetime and window_min < scheduled_datetime <= window_max:
                 in_window.append(record)
         return in_window
+
+    def get_scheduled_dates_range(self, cron: str, scheduled_date: datetime) -> Tuple[datetime, datetime]:
+        """The last two ticks of `cron` at or before `scheduled_date`, in UTC,
+        the cron firing in the timezone of the job (see
+        StarlakeDagsterUtils.get_scheduled_date)."""
+        utc = pytz.timezone('UTC')
+        (previous_tick, tick) = scheduled_dates_range(cron, scheduled_date.astimezone(pytz.timezone(self.job.timezone)))
+        return (previous_tick.astimezone(utc), tick.astimezone(utc))
+
+    def get_event_tick(self, event: EventLogRecord, cron: str) -> Optional[datetime]:
+        """The tick of `cron` at or before the partition of an event."""
+        partition = self.get_event_partition(event)
+        return StarlakeDagsterUtils.get_scheduled_date(cron, partition, self.job.timezone) if partition else None
+
+    def find_dataset_events_on_ticks(self, instance: DagsterInstance, asset_key: AssetKey, cron: str, ticks: Sequence[datetime], limit: int = 100) -> List[EventLogRecord]:
+        """The materializations of a dependency checked in dataset mode that
+        belong to one of the `ticks` of its cron, in the order they were
+        recorded (issue #172). Two lookups are merged:
+        - the materializations partitioned on the ticks, which is where a load
+          is partitioned;
+        - among the latest `limit` materializations, those partitioned off the
+          ticks whose tick (the one at or before their partition) is one of
+          them: a run given an off-tick partition, or recorded by a version of
+          starlake-dagster earlier than 0.5.12.
+        """
+        records = {
+            record.storage_id: record
+            for record in self.find_dataset_events(instance, asset_key, [tick.strftime(sl_timestamp_format) for tick in ticks], limit)
+        }
+        for record in self.find_dataset_events(instance, asset_key, None, limit):
+            if record.storage_id not in records and self.get_event_tick(record, cron) in ticks:
+                records[record.storage_id] = record
+        return [records[storage_id] for storage_id in sorted(records)]
 
     def get_dataset_and_partition(self, event: EventLogRecord) -> Tuple[StarlakeDataset, Optional[datetime]]:
         """Extracts the dataset from an asset materialization."""
@@ -910,14 +945,11 @@ class DagsterPipeline(AbstractPipeline[JobDefinition, OpDefinition, GraphDefinit
                     (scheduled_date_to_check_min, scheduled_date_to_check_max) = data_cycle_window(job.data_cycle, scheduled_date)
                     print(f"Dataset {dataset.uri} fires in every period of the data cycle {job.data_cycle}: its materializations are admitted within ({scheduled_date_to_check_min}, {scheduled_date_to_check_max}]")
                 else:
-                    (scheduled_date_to_check_min, scheduled_date_to_check_max) = scheduled_dates_range(cron, scheduled_date)
-                if original_cron and not data_cycle_mode:
-                    partitions = [
-                        scheduled_date_to_check_min.strftime(sl_timestamp_format),
-                        scheduled_date_to_check_max.strftime(sl_timestamp_format),
-                    ]
-                else:
-                    partitions = None
+                    # the ticks of the dataset's own cron are those of the job's timezone
+                    (scheduled_date_to_check_min, scheduled_date_to_check_max) = self.get_scheduled_dates_range(cron, scheduled_date) if original_cron else scheduled_dates_range(cron, scheduled_date)
+                # dataset mode with a cron of its own: the ticks whose
+                # materializations are looked up
+                ticks = (scheduled_date_to_check_min, scheduled_date_to_check_max) if original_cron and not data_cycle_mode else None
                 if not original_cron and previous_partition > scheduled_date_to_check_min:
                     scheduled_date_to_check_min = previous_partition
                 if beyond_data_cycle_allowed:
@@ -941,8 +973,10 @@ class DagsterPipeline(AbstractPipeline[JobDefinition, OpDefinition, GraphDefinit
                         # earlier attempt of the delivery lies on any tick of
                         # the period
                         events = self.find_dataset_events_in_window(instance, AssetKey(dataset.uri), original_cron, scheduled_date_to_check_min, scheduled_date_to_check_max, limit)
+                    elif ticks:
+                        events = self.find_dataset_events_on_ticks(instance, AssetKey(dataset.uri), original_cron, ticks, limit)
                     else:
-                        events = self.find_dataset_events(instance, AssetKey(dataset.uri), partitions, limit)
+                        events = self.find_dataset_events(instance, AssetKey(dataset.uri), None, limit)
                     if not events:
                         print(f"No dataset events for {dataset.uri} found between {scheduled_date_to_check_min} and {scheduled_date_to_check_max}")
                     else:
@@ -953,9 +987,11 @@ class DagsterPipeline(AbstractPipeline[JobDefinition, OpDefinition, GraphDefinit
                         # we check the dataset events in reverse order
                         while i <= nb_events and not found:
                             event = dataset_events[nb_events - i]
-                            mat = event.asset_materialization
-                            scheduled_datetime = self.get_event_partition(event)
-                            if scheduled_date_to_check_min >= scheduled_datetime or scheduled_datetime > scheduled_date_to_check_max:
+                            # looked up by tick, dated by it: an off-tick
+                            # materialization stands for its own tick, not for
+                            # the next one (issue #172)
+                            scheduled_datetime = self.get_event_tick(event, original_cron) if ticks else self.get_event_partition(event)
+                            if not scheduled_datetime or scheduled_date_to_check_min >= scheduled_datetime or scheduled_datetime > scheduled_date_to_check_max:
                                 print(f"Dataset {event.partition_key or event.storage_id} for {dataset.uri} with scheduled datetime {scheduled_datetime} not between {scheduled_date_to_check_min} and {scheduled_date_to_check_max}")
                                 i += 1
                             else:

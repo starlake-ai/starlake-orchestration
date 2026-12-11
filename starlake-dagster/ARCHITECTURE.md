@@ -52,6 +52,18 @@ Each execution environment's `sl_job()` creates an `@op` that, on success, yield
 - `AssetMaterialization(asset_key=AssetKey(uri))` with metadata: `sl_uri`, `sl_cron`, `sl_freshness`, `sl_scheduled_date`, `sl_dry_run`, and (when present) `sl_options` (see [Runtime options propagation](#runtime-options-propagation-sl_options))
 - The materialization is tagged with `partition = logical_datetime` (the scheduled date formatted as `sl_timestamp_format`)
 
+**Scheduled date of a run** (since 0.5.12, issue #172) — a run that has no partition is dated by the tick of its dataset's cron at or before its date, as on Airflow and Snowflake, for both the materialization's partition and `--scheduledDate`, so that the pipelines that depend on the dataset find it. With a load scheduled `0 6 * * *`:
+
+| Run | Dated by |
+|-----|----------|
+| Run that carries a partition (a partitioned run, a run that the pipeline sensor requests on a date) or a `logical_datetime` tag | it, **kept as is**: a partition is the scheduled date. Dagster's time-window key is the window start, so the run of `[1 December 06:00, 2 December 06:00)` is dated 1 December 06:00 |
+| Run of the pipeline's `ScheduleDefinition` | the tick it was launched for (`.dagster/scheduled_execution_time` tag), however late it starts |
+| Run given `logical_datetime: 2026-12-02T13:00:00+0000` in its config | 2 December 06:00 |
+| Any other run without partition (launched from the UI, by another job or sensor; by the pipeline sensor when the pipeline has a single dependency) on 2 December at 07:30 | 2 December 06:00 |
+| The same on 2 December at 05:30, before the tick | 1 December 06:00: to load the files of 2 December ahead of time, give the run its partition |
+
+A dataset without a cron keeps the run's date. The ticks are those of the job's `timezone` option (`UTC` by default), like those of its `ScheduleDefinition`, and the dates are written in UTC: the pipelines that produce and consume a dataset must declare the same `timezone`. The data interval of a transform (`sl_data_interval_start` / `sl_data_interval_end`) and the data cycle are still computed on UTC ticks. **Behaviour change:** a run given an off-tick `logical_datetime` no longer ships it as its `--scheduledDate`; to date a run off the ticks, give it a partition (the `dagster/partition` tag). The `sl_data_interval_start` / `sl_data_interval_end` of a transform given both `logical_datetime` and `previous_logical_datetime` remain the bounds given.
+
 The `StarlakeDagsterUtils.get_materialization()` method builds these materializations with full metadata and partition tags, including `PARTITION_NAME_TAG` and `data_interval_end`.
 
 **2. Sensor monitors upstream assets**
@@ -96,6 +108,7 @@ This is the Dagster equivalent of Airflow's `check_datasets()`. Same logical pha
 |------|--------|----------|
 | Find previous successful partition | `get_previous_partition()` | `instance.get_runs(RunsFilter(job_name, statuses=[SUCCESS]))` |
 | Retrieve materialization events | `find_dataset_events()` | `instance.fetch_materializations(AssetRecordsFilter)` |
+| Retrieve the materializations of the ticks of a dataset-mode window | `find_dataset_events_on_ticks()` | `instance.fetch_materializations(AssetRecordsFilter)`, twice |
 | Retrieve the materializations of a data-cycle window | `find_dataset_events_in_window()` | `instance.fetch_materializations(AssetRecordsFilter)`, twice |
 | Extract partition from event | `get_event_partition()` | `event.partition_key` or `event.asset_materialization.metadata` |
 
@@ -106,7 +119,7 @@ The anchor (`scheduled_date`) is the greatest scheduled date among the unconsume
   - **Optional datasets**: skip if frequency > data_cycle frequency
   - **Beyond-data-cycle**: extend window by ±freshness seconds
   - Both comparisons use `get_cron_frequency`, which measures the gap between the next two ticks from the wall clock, so for monthly crons their outcome can change with the month the check runs in; the data-cycle mode removes this for the datasets it covers
-  - The event-log lookup of a dataset with a cron of its own only fetches the materializations partitioned on the two boundary ticks of its window (before the widening)
+  - The event-log lookup of a dataset with a cron of its own fetches the materializations of the two boundary ticks of its window (before the widening): those partitioned on them and, among its latest `limit` materializations, those partitioned off the ticks whose tick (the one at or before their partition) is one of them, dated by that tick (since 0.5.12, issue #172): a run given an off-tick partition, or recorded by an earlier version. A materialization of 1 December 07:30 of a `0 6 * * *` dataset found there thus stands for 1 December 06:00, not for 2 December 06:00. One that is still unconsumed keeps its own date: it may anchor a run off the tick, or fall in the window of the next one
 - **Scheduled datasets**: check triggering partition in window, then query historical materializations
 - **Non-scheduled datasets**: check materializations between `previous_partition - freshness` and `scheduled_date + freshness`
 
@@ -202,8 +215,9 @@ Run configuration schema injected into every `@op`: `logical_datetime` (str), `p
 #### `StarlakeDagsterUtils`
 
 Static utilities — replaces Airflow's Jinja2 macros with explicit runtime calls:
-- `get_logical_datetime(context, config)` — resolves from: partition key → config → run launch time → now
-- `get_materialization(context, config, dataset)` — builds `AssetMaterialization` with full metadata (including the merged `sl_options` sections) and partition tags
+- `get_logical_datetime(context, config, dataset=None, timezone='UTC')` — resolves from: partition key → config → tick of the schedule that launched the run → run launch time → now; unless it comes from a partition, the date is rounded to the tick of the dataset's cron at or before it (see *Scheduled date of a run*)
+- `get_scheduled_date(cron, date, timezone='UTC')` — that tick, in UTC
+- `get_materialization(context, config, dataset, timezone='UTC')` — builds `AssetMaterialization` with full metadata (including the merged `sl_options` sections) and partition tags
 - `get_transform_options(context, config, params)` — computes `sl_data_interval_start` / `sl_data_interval_end`
 - `collect_sl_options(materializations)` — fail-loud merge of the `sl_options` sections carried by triggering materializations, by union for the keys declared so
 - `collect_sl_options_with_merge(materializations, superseded=(), accepted=())` — the same, also returning the merge declarations of the keys (used by the pipeline sensor, which relays them); the `superseded` materializations add their values to the keys declared union only; the `accepted` event-log records (materializations accepted by the sensor's check, issue #168) are merged under the same rules when they carry run variables, with their own error label and recovery
