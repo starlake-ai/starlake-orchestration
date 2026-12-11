@@ -181,7 +181,7 @@ The framework consumes this contract through the **opt-in** `pre_load_not_ready_
 
 - exit 0 + marker absent → **READY** → proceed;
 - exit 0 + marker present → **consume** (delete first), then signal **NOT READY** through the mechanism's existing primitive (skip via `skip_or_start`, poke-again in sensor/poke-loop/cloud waiting);
-- non-zero / engine failure → **REAL FAILURE** → fail now (opt-in behavior improvement: a crashed CLI no longer reads as "nothing to load", and broken invocations no longer poke until timeout).
+- non-zero / engine failure → **REAL FAILURE** → fail now (opt-in behavior improvement: a crashed CLI no longer reads as "nothing to load", and broken invocations no longer poke until timeout). On Airflow, a transient cloud API error that refuses the submission of a waiting pre-load is not one (see starlake-airflow's README).
 
 Scheme support is **engine-gated at definition time**: local absolute paths (or `file://`) on shell, `gs://` on cloud_run/dataproc, `s3://` on fargate — any mismatch raises a `ValueError` naming the engine. Default consumption handlers ship in core: local handlers in `ai.starlake.sentinel`, GCS/S3 handler factories in `ai.starlake.gcp`/`ai.starlake.aws` with **lazy SDK imports** — install them with the extras `pip install starlake-orchestration[gcp]` (google-cloud-storage) or `starlake-orchestration[aws]` (boto3). The Airflow cloud paths override the defaults with `GCSHook`/`S3Hook` so `gcp_conn_id`/`aws_conn_id` and `impersonation_chain` are honored.
 

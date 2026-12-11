@@ -33,6 +33,8 @@ from ai.starlake.airflow import StarlakeAirflowJob, StarlakeAirflowOptions, Star
 
 from ai.starlake.airflow.compat import BaseOperator, TriggerRule, ti_xcom_push
 
+from airflow.exceptions import AirflowException
+
 class StarlakeAirflowDataprocMasterConfig(StarlakeDataprocMasterConfig, StarlakeAirflowOptions):
     def __init__(self, machine_type: str, disk_type: str, disk_size: int, options: dict, **kwargs):
         super().__init__(
@@ -363,7 +365,14 @@ class StarlakeAirflowDataprocCluster(StarlakeAirflowOptions):
                     do_xcom_push=False,
                     **_common
                 )
-                run_op.execute(context)
+                try:
+                    run_op.execute(context)
+                except Exception as e:
+                    if run_op.job_id:
+                        # the job was submitted: it runs, or ran, so this is
+                        # not a refused submission (issue #173)
+                        raise AirflowException(f"Dataproc job {run_op.job_id}: {e}") from e
+                    raise
                 return True
             kwargs.setdefault('retries', 0)
             return StarlakeCloudPreloadSensor(
@@ -546,17 +555,18 @@ class DataprocJobOperator(StarlakeDatasetMixin, DataprocSubmitJobOperator):
             job = copy.deepcopy(self.job)
             job.setdefault("reference", {})["job_id"] = f"{safe_task_id}_{str(uuid.uuid4())[:8]}"
             self.job = job
-            # a SUBMISSION-phase failure routes through the same waiting
-            # verdict as the resume phase, so soft_fail is honored whichever
-            # phase the terminal attempt fails in.
+            # a SUBMISSION-phase failure routes, without a sentinel, through
+            # the same waiting verdict as the resume phase, so soft_fail is
+            # honored whichever phase the terminal attempt fails in.
             try:
                 return super().execute(context)
             except Exception as e:
                 if self.sentinel_path:
                     # story 6.12 — 'not ready' exits 0 in sentinel mode: an
                     # engine failure is REAL → fail fast, do not burn the
-                    # retries-as-poke budget
-                    StarlakeAirflowJob._sl_sentinel_engine_failure(self.task_id, e)
+                    # retries-as-poke budget. A transient API error that
+                    # refuses the submission spends one attempt (issue #173)
+                    StarlakeAirflowJob._sl_sentinel_submission_failure(self.task_id, e, accepted=bool(self.job_id))
                 return StarlakeAirflowJob._sl_deferrable_wait_failure(
                     context, self.pre_load_wait, self.task_id, e
                 )

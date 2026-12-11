@@ -67,6 +67,7 @@ from ai.starlake.airflow.compat import Context
 
 
 import logging
+import time
 
 import pytz
 
@@ -1435,7 +1436,11 @@ fi
         marker was deleted FIRST — no stale positives on the next check)."""
         scope_parts = cls._sl_sentinel_scope_parts(context)
         path = substitute_scope(sentinel_path, *scope_parts)
-        return consume_sentinel(path, exists_fn, delete_fn)
+        return consume_sentinel(
+            path,
+            lambda p: cls._sl_retry_transient(lambda: exists_fn(p)),
+            lambda p: cls._sl_retry_transient(lambda: delete_fn(p)),
+        )
 
     @classmethod
     def _sl_sentinel_engine_failure(cls, task_id: str, error: BaseException):
@@ -1451,13 +1456,130 @@ fi
             f"sentinel mode, so this is a real failure: {error}"
         )
 
+    #: Transient cloud API errors (issue #173): unavailability, throttling,
+    #: internal error, deadline. They are matched by qualified name along the
+    #: error's MRO (DeadlineExceeded is a GatewayTimeout, ResourceExhausted a
+    #: TooManyRequests), so that this module stays provider-free.
+    _SL_TRANSIENT_API_ERRORS = frozenset({
+        "google.api_core.exceptions.ServiceUnavailable",
+        "google.api_core.exceptions.TooManyRequests",
+        "google.api_core.exceptions.InternalServerError",
+        "google.api_core.exceptions.BadGateway",
+        "google.api_core.exceptions.GatewayTimeout",
+        # the client gave up retrying one of the errors above
+        "google.api_core.exceptions.RetryError",
+        # the token endpoint could not be reached
+        "google.auth.exceptions.TransportError",
+        # no answer from the AWS endpoint
+        "botocore.exceptions.ConnectionError",
+        "botocore.exceptions.HTTPClientError",
+    })
+
+    #: Codes of a botocore ClientError that are transient whatever their HTTP
+    #: status: AWS throttling errors are mostly 400s.
+    _SL_TRANSIENT_AWS_CODES = frozenset({
+        "Throttling",
+        "ThrottlingException",
+        "ThrottledException",
+        "RequestThrottled",
+        "RequestThrottledException",
+        "RequestLimitExceeded",
+        "TooManyRequestsException",
+        "BandwidthLimitExceeded",
+        "PriorRequestNotComplete",
+        "RequestTimeout",
+        "RequestTimeoutException",
+    })
+
+    #: Reasons for which ECS RunTask places no task: no capacity for now
+    #: (RESOURCE:CPU, RESOURCE:MEMORY, RESOURCE:ENI...).
+    _SL_TRANSIENT_ECS_REASONS = ("RESOURCE:", "Capacity is unavailable")
+
+    #: Over gRPC (Cloud Run, Dataproc), credentials that cannot be obtained
+    #: (revoked key, denied impersonation) surface as a ServiceUnavailable.
+    _SL_GRPC_CREDENTIALS_FAILURE = "Getting metadata from plugin failed"
+
+    #: Seconds slept between two reads of the verdict of an execution that ran,
+    #: on a transient cloud API error.
+    _SL_TRANSIENT_RETRY_DELAYS = (2, 5, 10)
+
+    @classmethod
+    def _sl_is_transient_api_error(cls, error: BaseException) -> bool:
+        """Whether `error` is a transient cloud API error (issue #173).
+
+        Only the error itself is looked at, never the ones it wraps: the
+        providers report an execution that ran and failed as an
+        AirflowException, which may wrap the operation's own error (INTERNAL,
+        UNAVAILABLE...) — that one is a real failure.
+        """
+        names = {f"{base.__module__}.{base.__qualname__}" for base in type(error).__mro__}
+        if not names.isdisjoint(cls._SL_TRANSIENT_API_ERRORS):
+            return cls._SL_GRPC_CREDENTIALS_FAILURE not in str(error)
+        if "botocore.exceptions.ClientError" in names:
+            response = getattr(error, "response", None) or {}
+            code = (response.get("Error") or {}).get("Code")
+            status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+            return code in cls._SL_TRANSIENT_AWS_CODES or status == 429 or (isinstance(status, int) and status >= 500)
+        if any(name.endswith(".EcsOperatorError") for name in names):
+            return any(
+                reason in str((failure or {}).get("reason") or "")
+                for failure in getattr(error, "failures", None) or []
+                for reason in cls._SL_TRANSIENT_ECS_REASONS
+            )
+        return False
+
+    @classmethod
+    def _sl_sentinel_submission_failure(cls, task_id: str, error: BaseException, accepted: bool = False):
+        """Verdict for an exception of the submission of a deferrable pre-load
+        while the sentinel is configured — always raises (issue #173).
+
+        A transient cloud API error that refuses the submission says nothing
+        about the files, as no execution exists: it raises an ordinary
+        AirflowException, so that Airflow spends one attempt of the waiting
+        budget. On the last attempt the task fails, even with
+        ``pre_load_sensor_soft_fail``: only "not ready" is skipped. Anything
+        else is a real failure: fail fast. So is any error once the API has
+        `accepted` the submission: the execution runs, or ran, and another one
+        could lose its verdict (with the ack strategy, the first one deletes
+        the ack file).
+        """
+        if not accepted and cls._sl_is_transient_api_error(error):
+            raise AirflowException(
+                f"Preload for task {task_id} could not be submitted because of a transient cloud API error, "
+                f"which says nothing about the files; the next attempt, if any, submits it again: {error}"
+            ) from error
+        cls._sl_sentinel_engine_failure(task_id, error)
+
+    @classmethod
+    def _sl_retry_transient(cls, call):
+        """The result of `call`, which reads or consumes the verdict of an
+        execution that ran, called again a few times on a transient cloud API
+        error (issue #173): the execution must not be submitted again."""
+        for delay in cls._SL_TRANSIENT_RETRY_DELAYS:
+            try:
+                return call()
+            except Exception as e:
+                if not cls._sl_is_transient_api_error(e):
+                    raise
+                logging.getLogger(__name__).warning(f"Transient cloud API error, next try in {delay}s: {e}")
+                time.sleep(delay)
+        return call()
+
     @classmethod
     def _sl_sentinel_deferrable_success(cls, context, pre_load_wait: 'PreLoadWait', task_id: str, sentinel_path: str, exists_fn, delete_fn) -> bool:
         """Deferrable-path verdict after a SUCCESSFUL terminal state: consume
         the sentinel; READY → True (truthy XCom → skip_or_start proceeds),
         NOT READY → the existing keep-waiting primitive (the not-ready raise
-        consumed by the retries-as-poke budget — story 6.5 mechanics)."""
-        if cls._sl_sentinel_ready(sentinel_path, context, exists_fn, delete_fn):
+        consumed by the retries-as-poke budget — story 6.5 mechanics).
+
+        A sentinel that cannot be read or deleted is a real failure: another
+        attempt would not read it again but submit another execution, which
+        could lose the verdict of this one (issue #173)."""
+        try:
+            ready = cls._sl_sentinel_ready(sentinel_path, context, exists_fn, delete_fn)
+        except Exception as e:
+            cls._sl_sentinel_engine_failure(task_id, e)
+        if ready:
             return True
         ti = context["ti"]
         last = cls._sl_is_last_attempt(ti.try_number, ti.max_tries)
@@ -1978,10 +2100,11 @@ class StarlakeCloudPreloadSensor(StarlakeDatasetMixin, BaseSensorOperator):
         try:
             succeeded = bool(self._submit_and_wait(context, payload))
         except Exception as e:
-            if self._sentinel_path:
+            if self._sentinel_path and not StarlakeAirflowJob._sl_is_transient_api_error(e):
                 # story 6.12 — sentinel mode: 'not ready' exits 0, so a failed
                 # submission/run is a REAL failure → fail fast instead of
-                # poking until timeout
+                # poking until timeout. A transient cloud API error that
+                # refuses the submission is not: it pokes again (issue #173)
                 StarlakeAirflowJob._sl_sentinel_engine_failure(self.task_id, e)
             # A failed submission (no files yet, or a transient error) pokes
             # again — the wall-clock timeout/soft_fail window is the terminal
