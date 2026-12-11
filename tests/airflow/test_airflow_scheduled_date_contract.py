@@ -362,7 +362,9 @@ class TestEveryEngineRendersTheSameDate:
         source = self._source(*relparts)
 
         assert source.count(self.COMMAND_TEMPLATE) == 1, relparts
-        assert "self.scheduled_date_params(params, scheduled_date)" in source, relparts
+        # the Dataproc task is built by the cluster, which is not a StarlakeAirflowJob
+        owner = "StarlakeAirflowJob" if "dataproc" in relparts[-1] else "self"
+        assert f"kwargs.update({{'params': {owner}.scheduled_date_params(params, scheduled_date)}})" in source, relparts
 
     def test_the_event_template_falls_back_like_the_command_template(self):
         """Both read the interval end pushed by the start task first
