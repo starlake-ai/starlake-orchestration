@@ -18,7 +18,7 @@ from typing import Callable, List, NamedTuple, Optional, Tuple, TypeVar, Union
 
 from ai.starlake.job import StarlakePreLoadStrategy, IStarlakeJob, StarlakeSparkConfig, StarlakeOptions, StarlakeOrchestrator, TaskType
 
-from ai.starlake.common import is_valid_cron, sl_cron_start_end_dates, sl_timestamp_format, StarlakeParameters
+from ai.starlake.common import is_valid_cron, sl_cron_start_end_dates, sl_scheduled_date, sl_timestamp_format, StarlakeParameters
 
 from ai.starlake.dataset import StarlakeDataset, AbstractEvent
 
@@ -30,6 +30,8 @@ from dagster import AssetKey, Failure, Output, Out, op, AssetMaterialization, Op
 from dagster._core.definitions import NodeDefinition
 
 from dagster._core.definitions.partition import PARTITION_NAME_TAG
+
+from dagster._core.storage.tags import SCHEDULED_EXECUTION_TIME_TAG
 
 from datetime import datetime
 
@@ -400,15 +402,43 @@ class StarlakeDagsterUtils:
         return date_str.replace('T', ' ').replace('.', ':').replace('_', '+')
 
     @classmethod
-    def get_logical_datetime(cls, context: OpExecutionContext, config: DagsterLogicalDatetimeConfig, **kwargs) -> datetime:
+    def get_scheduled_date(cls, cron: Optional[str], date: datetime, timezone: str = 'UTC') -> datetime:
+        """The scheduled date of a run dated `date` (issue #172): the tick of
+        `cron` at or before it, in UTC, or the date itself without a cron.
+
+        Args:
+            cron (Optional[str]): The optional cron expression.
+            date (datetime): The date.
+            timezone (str): The timezone in which the cron fires, the job's one
+                (its ScheduleDefinition and its partitions fire in it). Defaults
+                to 'UTC'.
+
+        Returns:
+            datetime: The scheduled date.
+        """
+        if not cron or not is_valid_cron(cron):
+            return date
+        return sl_scheduled_date(cron, date.astimezone(pytz.timezone(timezone))).astimezone(pytz.timezone('UTC'))
+
+    @classmethod
+    def get_logical_datetime(cls, context: OpExecutionContext, config: DagsterLogicalDatetimeConfig, dataset: Optional[Union[StarlakeDataset, str]] = None, timezone: str = 'UTC', schedule_tick: bool = True, **kwargs) -> datetime:
         """Get the logical datetime.
         Args:
             context (OpExecutionContext): The context.
             config (DagsterLogicalDatetimeConfig): The logical datetime config.
+            dataset (Optional[Union[StarlakeDataset, str]]): The optional dataset that the run produces.
+            timezone (str): The timezone in which the dataset's cron fires. Defaults to 'UTC'.
+            schedule_tick (bool): Whether the run of a schedule is dated by its tick, rather than by its launch time. Defaults to True.
 
         If the partition key is set, it will be used to determine the logical datetime.
         If the partition key is not set, it will use the logical_datetime from the config.
-        If neither is set, it will use the launch time of the run or the current time if the launch time is not available.
+        If neither is set, it will use the tick of the schedule that launched the run, if any,
+        or the launch time of the run, or the current time if the launch time is not available.
+
+        A date that does not come from a partition is rounded to the tick of the
+        dataset's cron at or before it, as on Airflow and Snowflake, so that the
+        pipelines that depend on the dataset find it (issue #172). A partition
+        is the scheduled date itself: it is kept as is.
 
         Returns:
             datetime: The logical datetime.
@@ -426,6 +456,11 @@ class StarlakeDagsterUtils:
         elif config.logical_datetime:
             from dateutil import parser
             logical_datetime = parser.isoparse(config.logical_datetime).astimezone(pytz.timezone('UTC'))
+        elif schedule_tick and context.get_tag(SCHEDULED_EXECUTION_TIME_TAG):
+            # the run of a ScheduleDefinition has no partition: Dagster tags it
+            # with the tick it was launched for
+            from dateutil import parser
+            logical_datetime = parser.isoparse(context.get_tag(SCHEDULED_EXECUTION_TIME_TAG)).astimezone(pytz.timezone('UTC'))
         else:
             run_stats = context.instance.get_run_stats(context.dagster_run.run_id)._asdict()
             launch_time = run_stats.get('launch_time')
@@ -433,6 +468,8 @@ class StarlakeDagsterUtils:
                 logical_datetime = datetime.now().astimezone(pytz.timezone('UTC'))
             else:
                 logical_datetime = datetime.fromtimestamp(run_stats.get('launch_time')).astimezone(pytz.timezone('UTC'))
+        if not partition_key and isinstance(dataset, StarlakeDataset):
+            logical_datetime = cls.get_scheduled_date(dataset.cron, logical_datetime, timezone)
         context.log.info(f"logical datetime : {logical_datetime}")
         return logical_datetime
 
@@ -450,22 +487,26 @@ class StarlakeDagsterUtils:
         """
         if isinstance(dataset, str):
             return AssetKey(dataset)
-        return AssetKey(dataset.refresh(cls.get_logical_datetime(context, config, **kwargs)).url)
+        # neither rounded nor dated by the tick of a schedule, unlike the
+        # materialization: the url holds the tick strictly before the date, so
+        # the tick itself would name the previous one
+        return AssetKey(dataset.refresh(cls.get_logical_datetime(context, config, schedule_tick=False, **kwargs)).url)
 
     @classmethod
-    def get_materialization(cls, context: OpExecutionContext, config: DagsterLogicalDatetimeConfig, dataset: Union[StarlakeDataset, str], **kwargs) -> AssetMaterialization:
+    def get_materialization(cls, context: OpExecutionContext, config: DagsterLogicalDatetimeConfig, dataset: Union[StarlakeDataset, str], timezone: str = 'UTC', **kwargs) -> AssetMaterialization:
         """Get the asset materialization.
 
         Args:
             context (OpExecutionContext): The context.
             config (DagsterLogicalDatetimeConfig): The logical datetime config.
             dataset (Union[StarlakeDataset, str]): The dataset.
+            timezone (str): The timezone in which the dataset's cron fires. Defaults to 'UTC'.
 
         Returns:
             AssetMaterialization: The asset materialization.
         """
         from dagster._core.definitions.metadata import MetadataValue
-        logical_datetime = cls.get_logical_datetime(context, config, **kwargs)
+        logical_datetime = cls.get_logical_datetime(context, config, dataset=dataset, timezone=timezone, **kwargs)
         partition_key = logical_datetime.strftime(sl_timestamp_format)
         if isinstance(dataset, str):
             metadata = {

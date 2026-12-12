@@ -254,7 +254,7 @@ class StarlakeDagsterDataprocJob(StarlakeDagsterJob):
             tmp_arguments = []
             tmp_arguments.append("--scheduledDate")
             from ai.starlake.common import sl_timestamp_format
-            logical_datetime: str = StarlakeDagsterUtils.get_logical_datetime(context, config).strftime(sl_timestamp_format)
+            logical_datetime: str = StarlakeDagsterUtils.get_logical_datetime(context, config, dataset=dataset, timezone=self.timezone).strftime(sl_timestamp_format)
             # UNQUOTED (issue #113, mirrors Airflow #99/#101): spark_job.args
             # reach the Spark job argv directly — no shell ever consumes
             # quotes on this path
@@ -448,7 +448,7 @@ class StarlakeDagsterDataprocJob(StarlakeDagsterJob):
                 for asset in attempt_assets:
                     yield AssetMaterialization(asset_key=asset.path, description=f"Spark job {effective_job_id} submitted to Dataproc cluster {self.__dataproc__.cluster_name}")
                 if dataset:
-                    yield StarlakeDagsterUtils.get_materialization(context, config, dataset, extra=extra, **kwargs)
+                    yield StarlakeDagsterUtils.get_materialization(context, config, dataset, timezone=self.timezone, extra=extra, **kwargs)
 
                 yield Output(value=effective_job_id, output_name=out)
 

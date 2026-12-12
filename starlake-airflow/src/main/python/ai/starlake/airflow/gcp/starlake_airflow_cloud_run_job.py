@@ -371,7 +371,14 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
                     do_xcom_push=False,
                     **_common
                 )
-                run_op.execute(context)
+                try:
+                    run_op.execute(context)
+                except Exception as e:
+                    if run_op.operation:
+                        # the job was submitted: it runs, or ran, so this is
+                        # not a refused submission (issue #173)
+                        raise AirflowException(f"Cloud Run job {run_op.job_name}: {e}") from e
+                    raise
                 return True
             kwargs.pop('retry_delay', None)
             kwargs.setdefault('retries', 0)
@@ -724,9 +731,9 @@ class CloudRunJobOperator(StarlakeDatasetMixin, CloudRunExecuteJobOperator):
         # verdict is applied on resume in execute_complete. Bypass both the ASYNC
         # custom-hook path and the SYNC swallow. TaskDeferred is a BaseException,
         # so the except below cannot catch the defer control flow. A SUBMISSION-
-        # phase failure (cloud API error before the defer) routes through the
-        # same waiting verdict as the resume phase, so soft_fail is honored
-        # whichever phase the terminal attempt fails in.
+        # phase failure (cloud API error before the defer) routes, without a
+        # sentinel, through the same waiting verdict as the resume phase, so
+        # soft_fail is honored whichever phase the terminal attempt fails in.
         if self.preload and self.pre_load_wait is not None:
             try:
                 return super(CloudRunJobOperator, self).execute(context)
@@ -734,8 +741,9 @@ class CloudRunJobOperator(StarlakeDatasetMixin, CloudRunExecuteJobOperator):
                 if self.sentinel_path:
                     # story 6.12 — 'not ready' exits 0 in sentinel mode: an
                     # engine failure is REAL → fail fast, do not burn the
-                    # retries-as-poke budget
-                    StarlakeAirflowJob._sl_sentinel_engine_failure(self.task_id, e)
+                    # retries-as-poke budget. A transient API error that
+                    # refuses the submission spends one attempt (issue #173)
+                    StarlakeAirflowJob._sl_sentinel_submission_failure(self.task_id, e, accepted=bool(self.operation))
                 return StarlakeAirflowJob._sl_deferrable_wait_failure(
                     context, self.pre_load_wait, self.task_id, e
                 )
@@ -802,8 +810,14 @@ class CloudRunJobOperator(StarlakeDatasetMixin, CloudRunExecuteJobOperator):
         # through the #92 swallow.
         if not (self.preload and self.pre_load_wait is not None):
             return super().execute_complete(context, event)
+        resume = super().execute_complete
         try:
-            super().execute_complete(context, event)
+            if self.sentinel_path:
+                # the provider calls the API here (get_job): a transient
+                # error does not fail an execution that succeeded (issue #173)
+                StarlakeAirflowJob._sl_retry_transient(lambda: resume(context, event))
+            else:
+                resume(context, event)
         except Exception as e:
             if self.sentinel_path:
                 # story 6.12 — engine failure in sentinel mode is REAL →

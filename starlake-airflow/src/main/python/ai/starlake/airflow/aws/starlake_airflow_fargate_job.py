@@ -28,6 +28,8 @@ from ai.starlake.aws import StarlakeFargateHelper
 
 from ai.starlake.airflow.compat import BaseOperator, PokeReturnValue, TaskGroup
 
+from airflow.exceptions import AirflowException
+
 from airflow.providers.amazon.aws.operators.ecs import EcsRunTaskOperator
 from airflow.providers.amazon.aws.sensors.ecs import EcsTaskStateSensor
 from airflow.providers.amazon.aws.hooks.ecs import EcsTaskStates
@@ -191,7 +193,14 @@ class StarlakeAirflowFargateJob(StarlakeAirflowJob):
                     do_xcom_push=False,
                     **_common
                 )
-                run_op.execute(context)
+                try:
+                    run_op.execute(context)
+                except Exception as e:
+                    if run_op.arn:
+                        # the task was started: it runs, or ran, so this is
+                        # not a refused submission (issue #173)
+                        raise AirflowException(f"ECS task {run_op.arn}: {e}") from e
+                    raise
                 return True
             kwargs.setdefault('retries', 0)
             return StarlakeCloudPreloadSensor(
@@ -357,17 +366,20 @@ class FargateTaskOperator(StarlakeDatasetMixin, EcsRunTaskOperator):
         # the verdict is applied on resume in execute_complete. Bypass the 6.3
         # swallow entirely: EcsRunTaskOperator.execute raises TaskDeferred as
         # control flow — a BaseException, so the except below cannot catch it.
-        # A SUBMISSION-phase failure (cloud API error before the defer) routes
-        # through the same waiting verdict as the resume phase, so soft_fail
-        # is honored whichever phase the terminal attempt fails in.
+        # A SUBMISSION-phase failure (cloud API error before the defer) routes,
+        # without a sentinel, through the same waiting verdict as the resume
+        # phase, so soft_fail is honored whichever phase the terminal attempt
+        # fails in.
         if self.preload and self.pre_load_wait is not None:
             try:
                 return super().execute(context)
             except Exception as e:
                 if self.sentinel_path:
                     # story 6.12 — 'not ready' exits 0 in sentinel mode: an
-                    # engine failure is REAL → fail fast
-                    StarlakeAirflowJob._sl_sentinel_engine_failure(self.task_id, e)
+                    # engine failure is REAL → fail fast. A transient API
+                    # error that refuses the submission spends one attempt
+                    # of the budget (issue #173)
+                    StarlakeAirflowJob._sl_sentinel_submission_failure(self.task_id, e, accepted=bool(self.arn))
                 return StarlakeAirflowJob._sl_deferrable_wait_failure(
                     context, self.pre_load_wait, self.task_id, e
                 )
@@ -415,8 +427,14 @@ class FargateTaskOperator(StarlakeDatasetMixin, EcsRunTaskOperator):
         # _sl_cloud_failure_swallowed.
         if not (self.preload and self.pre_load_wait is not None):
             return super().execute_complete(context, event)
+        resume = super().execute_complete
         try:
-            super().execute_complete(context, event)
+            if self.sentinel_path:
+                # the provider calls the API here (describe_tasks): a transient
+                # error does not fail an execution that succeeded (issue #173)
+                StarlakeAirflowJob._sl_retry_transient(lambda: resume(context, event))
+            else:
+                resume(context, event)
         except Exception as e:
             if self.sentinel_path:
                 # story 6.12 — engine failure in sentinel mode is REAL →

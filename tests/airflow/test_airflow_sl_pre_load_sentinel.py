@@ -174,6 +174,53 @@ def _dag():
     return DAG(dag_id="test_sentinel_dag", start_date=datetime(2024, 1, 1), schedule=None)
 
 
+def _api_error(qualified_name, message="boom", bases=(), **attributes):
+    """An instance of a class that bears the name of a provider's exception:
+    CI installs no cloud provider (issue #173). `bases` lists the qualified
+    names of its parents, the nearest first."""
+    cls = Exception
+    for name in reversed([qualified_name, *bases]):
+        module, _, qualname = name.rpartition(".")
+        cls = type(qualname, (cls,), {"__module__": module})
+    error = cls(message)
+    for key, value in attributes.items():
+        setattr(error, key, value)
+    return error
+
+
+def _client_error(code, status):
+    """A botocore ClientError, as the AWS SDK raises it."""
+    return _api_error(
+        "botocore.exceptions.ClientError",
+        f"{code} ({status})",
+        response={"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}},
+    )
+
+
+def _ecs_error(*reasons):
+    return _api_error(
+        "airflow.providers.amazon.aws.exceptions.EcsOperatorError",
+        ", ".join(reasons),
+        failures=[{"arn": "arn:aws:ecs:r:a:container-instance/i", "reason": reason} for reason in reasons],
+    )
+
+
+def _transient_error():
+    return _api_error("google.api_core.exceptions.ServiceUnavailable", "503 The service is currently unavailable.")
+
+
+def _assert_spends_one_attempt(attempt, error):
+    """`attempt` ends in an ordinary failure: Airflow retries it while the
+    waiting budget lasts. AirflowFailException (no retry at all) is a subclass
+    of AirflowException, hence the exact check."""
+    from airflow.exceptions import AirflowException, AirflowFailException
+    from ai.starlake.airflow.compat import AirflowSkipException
+    with pytest.raises(AirflowException) as exc_info:
+        attempt()
+    assert not isinstance(exc_info.value, (AirflowFailException, AirflowSkipException))
+    assert exc_info.value.__cause__ is error
+
+
 #: issue #162 — a templated value Airflow renders in the operator's payload
 REJECT_MAX_RECORDS_JINJA = "{{ params.sl_reject_max_records | default(10000) }}"
 
@@ -563,6 +610,29 @@ class TestCloudOperatorsSourceContract:
         # the operator plus, on cloud_run and fargate, the async completion sensor
         assert source.count('self.template_fields = tuple(self.template_fields) + ("sentinel_path",)') == pollers
 
+    @pytest.mark.parametrize("module", [
+        "gcp/starlake_airflow_cloud_run_job.py",
+        "aws/starlake_airflow_fargate_job.py",
+        "gcp/starlake_airflow_dataproc_job.py",
+    ])
+    def test_only_a_refused_submission_spends_one_attempt(self, module):
+        """Issue #173 — of the two phases of the deferrable waiting, the
+        submission classifies the error; the resume, whose execution ran,
+        always fails fast."""
+        import os
+        import re
+        import ai.starlake.airflow as pkg
+        with open(os.path.join(os.path.dirname(pkg.__file__), module)) as f:
+            source = f.read()
+        verdicts = re.findall(
+            r"except Exception as e:\n\s+if self\.sentinel_path:\n(?:\s+#.*\n)+"
+            r"\s+StarlakeAirflowJob\.(\w+)\(self\.task_id, e(, accepted=bool\(self\.\w+\))?\)\n"
+            r"\s+return StarlakeAirflowJob\._sl_deferrable_wait_failure\(",
+            source,
+        )
+        assert [name for name, _ in verdicts] == ["_sl_sentinel_submission_failure", "_sl_sentinel_engine_failure"]
+        assert source.count("StarlakeAirflowJob._sl_deferrable_wait_failure(") == 2
+
 
 class TestSentinelReadyHelper:
 
@@ -615,11 +685,226 @@ class TestDeferrableSentinelVerdicts:
                 self._wait(soft_fail=True), "t", "gs://b/d/x", lambda p: True, lambda p: None,
             )
 
+    @pytest.mark.parametrize("error", [PermissionError("403"), _transient_error()], ids=["denied", "unavailable"])
+    @pytest.mark.parametrize("found", [False, True], ids=["read", "delete"])
+    def test_unreadable_sentinel_fails_fast(self, monkeypatch, error, found):
+        """Issue #173 — the execution ran: an attempt more would submit another
+        one, which could lose its verdict."""
+        from airflow.exceptions import AirflowFailException
+        import ai.starlake.airflow.starlake_airflow_job as module
+        monkeypatch.setattr(module.time, "sleep", lambda delay: None)
+
+        def fails(path):
+            raise error
+
+        with pytest.raises(AirflowFailException):
+            module.StarlakeAirflowJob._sl_sentinel_deferrable_success(
+                _fake_context(try_number=1, max_tries=4), self._wait(soft_fail=True), "t", "gs://b/d/x",
+                (lambda p: True) if found else fails, fails,
+            )
+
     def test_engine_failure_fails_fast(self):
         from airflow.exceptions import AirflowFailException
         from ai.starlake.airflow import StarlakeAirflowJob
         with pytest.raises(AirflowFailException):
             StarlakeAirflowJob._sl_sentinel_engine_failure("t", RuntimeError("boom"))
+
+    def test_transient_api_error_spends_one_attempt(self):
+        from ai.starlake.airflow import StarlakeAirflowJob
+        error = _transient_error()
+        _assert_spends_one_attempt(lambda: StarlakeAirflowJob._sl_sentinel_submission_failure("t", error), error)
+
+    @pytest.mark.parametrize("error, accepted", [
+        (RuntimeError("boom"), False),
+        # the execution runs, or ran: submitting another one could lose its verdict
+        (_transient_error(), True),
+    ], ids=["not transient", "submission accepted"])
+    def test_any_other_failure_fails_fast(self, error, accepted):
+        from airflow.exceptions import AirflowFailException
+        from ai.starlake.airflow import StarlakeAirflowJob
+        with pytest.raises(AirflowFailException):
+            StarlakeAirflowJob._sl_sentinel_submission_failure("t", error, accepted=accepted)
+
+
+class TestTransientRetry:
+    """Issue #173 — reading the verdict of an execution that ran is tried
+    again, on a transient error only."""
+
+    @pytest.fixture(autouse=True)
+    def slept(self, monkeypatch):
+        import ai.starlake.airflow.starlake_airflow_job as module
+        slept = []
+        monkeypatch.setattr(module.time, "sleep", slept.append)
+        return slept
+
+    @staticmethod
+    def _failing(errors, result="done"):
+        errors = list(errors)
+        def call(*args):
+            if errors:
+                raise errors.pop(0)
+            return result
+        return call
+
+    def test_tries_again(self, slept):
+        from ai.starlake.airflow import StarlakeAirflowJob
+        assert StarlakeAirflowJob._sl_retry_transient(self._failing([_transient_error()] * 3)) == "done"
+        assert tuple(slept) == StarlakeAirflowJob._SL_TRANSIENT_RETRY_DELAYS
+
+    def test_gives_up(self, slept):
+        from ai.starlake.airflow import StarlakeAirflowJob
+        errors = [_transient_error() for _ in range(4)]
+        with pytest.raises(type(errors[-1])) as exc_info:
+            StarlakeAirflowJob._sl_retry_transient(self._failing(errors))
+        assert exc_info.value is errors[-1]
+
+    def test_any_other_error_is_raised_at_once(self, slept):
+        from ai.starlake.airflow import StarlakeAirflowJob
+        with pytest.raises(RuntimeError):
+            StarlakeAirflowJob._sl_retry_transient(self._failing([RuntimeError("boom")]))
+        assert slept == []
+
+    def test_the_marker_is_consumed_in_spite_of_transient_errors(self):
+        from ai.starlake.airflow import StarlakeAirflowJob
+        deleted = []
+        exists = self._failing([_transient_error()], result=True)
+        refused = [_transient_error()]
+
+        def delete(path):
+            if refused:
+                raise refused.pop()
+            deleted.append(path)
+
+        path = f"gs://b/d/{SENTINEL_SCOPE_TOKEN}.notready"
+        assert StarlakeAirflowJob._sl_sentinel_ready(path, _fake_context(), exists, delete) is False
+        assert deleted == ["gs://b/d/my_dag__wait_for__scheduled__2026-07-18T00:00:00+00:00.notready"]
+
+
+class TestTransientApiErrors:
+    """Issue #173 — which errors say nothing about the files. By name: CI
+    installs no cloud provider. TestRealProviderErrors checks the names."""
+
+    GOOGLE = "google.api_core.exceptions."
+    BOTO = "botocore.exceptions."
+
+    @pytest.mark.parametrize("error", [
+        _api_error(GOOGLE + "ServiceUnavailable"),
+        _api_error(GOOGLE + "TooManyRequests"),
+        _api_error(GOOGLE + "ResourceExhausted", bases=[GOOGLE + "TooManyRequests"]),
+        _api_error(GOOGLE + "InternalServerError"),
+        _api_error(GOOGLE + "BadGateway"),
+        _api_error(GOOGLE + "GatewayTimeout"),
+        _api_error(GOOGLE + "DeadlineExceeded", bases=[GOOGLE + "GatewayTimeout"]),
+        _api_error(GOOGLE + "RetryError"),
+        _api_error("google.auth.exceptions.TransportError"),
+        _api_error(BOTO + "EndpointConnectionError", bases=[BOTO + "ConnectionError"]),
+        _api_error(BOTO + "ReadTimeoutError", bases=[BOTO + "HTTPClientError"]),
+        _client_error("ThrottlingException", 400),
+        _client_error("RequestLimitExceeded", 400),
+        _client_error("Anything", 429),
+        _client_error("ServerException", 500),
+        _client_error("ServiceUnavailable", 503),
+        _ecs_error("RESOURCE:MEMORY"),
+        _ecs_error("RESOURCE:ENI"),
+        _ecs_error("Capacity is unavailable at this time. Please try again later or in a different availability zone"),
+    ], ids=repr)
+    def test_transient(self, error):
+        from ai.starlake.airflow import StarlakeAirflowJob
+        assert StarlakeAirflowJob._sl_is_transient_api_error(error) is True
+
+    @pytest.mark.parametrize("error", [
+        RuntimeError("boom"),
+        # not a cloud API error: a timeout of our own code proves nothing
+        TimeoutError("timed out"),
+        ConnectionError("connection refused"),
+        _api_error(GOOGLE + "PermissionDenied", bases=[GOOGLE + "Forbidden"]),
+        _api_error(GOOGLE + "NotFound"),
+        _api_error(GOOGLE + "InvalidArgument", bases=[GOOGLE + "BadRequest"]),
+        _api_error("google.auth.exceptions.RefreshError"),
+        # the same, over gRPC
+        _api_error(
+            GOOGLE + "ServiceUnavailable",
+            "503 Getting metadata from plugin failed with error: ('invalid_grant: Invalid JWT Signature.', {})",
+        ),
+        _api_error("some.other.library.ServiceUnavailable"),
+        _api_error(BOTO + "NoCredentialsError"),
+        _client_error("AccessDeniedException", 400),
+        _client_error("ClusterNotFoundException", 400),
+        _ecs_error("MISSING"),
+        _ecs_error(),
+        # the attributes the SDKs set are missing
+        _api_error(BOTO + "ClientError"),
+        _api_error(BOTO + "ClientError", response=None),
+        _api_error("airflow.providers.amazon.aws.exceptions.EcsOperatorError"),
+        _api_error("airflow.providers.amazon.aws.exceptions.EcsOperatorError", failures=[None, {}]),
+    ], ids=repr)
+    def test_not_transient(self, error):
+        from ai.starlake.airflow import StarlakeAirflowJob
+        assert StarlakeAirflowJob._sl_is_transient_api_error(error) is False
+
+    def test_a_failed_execution_is_never_transient(self):
+        """The providers report a failed execution as an AirflowException that
+        wraps the operation's error: the execution ran, and failed."""
+        from airflow.exceptions import AirflowException
+        from ai.starlake.airflow import StarlakeAirflowJob
+        operation_error = _api_error(self.GOOGLE + "InternalServerError", "500 The container exited with code 1")
+        try:
+            try:
+                raise operation_error
+            except Exception as e:
+                raise AirflowException(e) from e
+        except AirflowException as failure:
+            assert StarlakeAirflowJob._sl_is_transient_api_error(failure) is False
+
+
+@pytest.mark.skipif(not GOOGLE_AVAILABLE and not AMAZON_AVAILABLE, reason="Requires a cloud provider")
+class TestRealProviderErrors:
+    """Issue #173 — the names match the classes the SDKs really raise."""
+
+    @google_only
+    def test_google(self):
+        from google.api_core import exceptions
+        from google.auth.exceptions import RefreshError, TransportError
+        from ai.starlake.airflow import StarlakeAirflowJob
+        transient = [
+            exceptions.ServiceUnavailable("x"), exceptions.TooManyRequests("x"),
+            exceptions.ResourceExhausted("x"), exceptions.InternalServerError("x"),
+            exceptions.BadGateway("x"), exceptions.GatewayTimeout("x"),
+            exceptions.DeadlineExceeded("x"), exceptions.RetryError("x", cause=None),
+            TransportError("x"),
+        ]
+        final = [
+            exceptions.PermissionDenied("x"), exceptions.NotFound("x"),
+            exceptions.InvalidArgument("x"), exceptions.Aborted("x"), RefreshError("x"),
+        ]
+        assert [e for e in transient if not StarlakeAirflowJob._sl_is_transient_api_error(e)] == []
+        assert [e for e in final if StarlakeAirflowJob._sl_is_transient_api_error(e)] == []
+
+    @amazon_only
+    def test_amazon(self):
+        from airflow.providers.amazon.aws.exceptions import EcsOperatorError
+        from botocore import exceptions
+        from ai.starlake.airflow import StarlakeAirflowJob
+
+        def client_error(code, status):
+            return exceptions.ClientError(
+                {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "RunTask"
+            )
+
+        transient = [
+            client_error("ThrottlingException", 400), client_error("ServerException", 500),
+            exceptions.EndpointConnectionError(endpoint_url="x"),
+            exceptions.ConnectTimeoutError(endpoint_url="x"),
+            exceptions.ReadTimeoutError(endpoint_url="x"),
+            exceptions.ConnectionClosedError(endpoint_url="x"),
+            EcsOperatorError([{"reason": "RESOURCE:CPU"}], "x"),
+        ]
+        final = [
+            client_error("AccessDeniedException", 400), exceptions.NoCredentialsError(),
+            EcsOperatorError([{"reason": "MISSING"}], "x"),
+        ]
+        assert [e for e in transient if not StarlakeAirflowJob._sl_is_transient_api_error(e)] == []
+        assert [e for e in final if StarlakeAirflowJob._sl_is_transient_api_error(e)] == []
 
 
 class TestCloudPreloadSensorSentinel:
@@ -671,6 +956,11 @@ class TestCloudPreloadSensorSentinel:
         from airflow.exceptions import AirflowFailException
         with pytest.raises(AirflowFailException):
             self._sensor(store=set(), submit_error=RuntimeError("IAM denied")).poke(_fake_context())
+
+    def test_transient_api_error_pokes_again(self):
+        """Issue #173 — a 503 on submission says nothing about the files."""
+        sensor = self._sensor(store=set(), submit_error=_transient_error())
+        assert sensor.poke(_fake_context()) is None
 
     def test_without_sentinel_submission_error_still_pokes(self):
         """6.5 regression pin — sentinel off keeps the poke-again-on-error
@@ -736,6 +1026,82 @@ class TestWrapperBuilders:
 # ---------------------------------------------------------------------------
 # 7. Provider-guarded — cloud_run
 # ---------------------------------------------------------------------------
+
+def _provider_raises(monkeypatch, provider_class, method, errors, **attributes):
+    """Makes the provider's `method` raise the `errors`, then succeed, after
+    setting `attributes` on the operator; returns the list of its calls."""
+    errors = list(errors)
+    calls = []
+
+    def call(self, context, event=None):
+        calls.append(method)
+        for name, value in attributes.items():
+            setattr(self, name, value)
+        if errors:
+            raise errors.pop(0)
+
+    monkeypatch.setattr(provider_class, method, call)
+    return calls
+
+
+_SUBMISSION_ERRORS = pytest.mark.parametrize("error, transient", [
+    (_transient_error(), True),
+    (_client_error("ThrottlingException", 400), True),
+    (_client_error("AccessDeniedException", 400), False),
+    (RuntimeError("IAM denied"), False),
+], ids=["unavailable", "throttled", "denied", "other"])
+
+
+def _check_the_submission_verdict(monkeypatch, provider_class, task, error, transient):
+    """Issue #173 — the verdict of a refused submission, whichever the
+    attempt: the last one fails the task too, soft fail only skips a 'not
+    ready'."""
+    from airflow.exceptions import AirflowFailException
+    assert task.pre_load_wait.soft_fail is True
+    _provider_raises(monkeypatch, provider_class, "execute", [error] * 2)
+    for try_number in (1, 5):
+        context = _fake_context(try_number=try_number, max_tries=4)
+        if transient:
+            _assert_spends_one_attempt(lambda: task.execute(context), error)
+        else:
+            with pytest.raises(AirflowFailException):
+                task.execute(context)
+
+
+def _check_the_resume_verdicts(monkeypatch, provider_class, task):
+    """Issue #173 — the execution ran: a transient error while the provider
+    reads its state is tried again, and never submits another execution."""
+    from airflow.exceptions import AirflowFailException
+    import ai.starlake.airflow.starlake_airflow_job as module
+    monkeypatch.setattr(module.time, "sleep", lambda delay: None)
+    monkeypatch.setattr(type(task), "_sl_sentinel_hook_handlers", lambda self: ((lambda p: False), (lambda p: None)))
+    with monkeypatch.context() as submission:
+        submission.setattr(provider_class, "execute", lambda *args, **kwargs: pytest.fail("submitted again"))
+
+        calls = _provider_raises(monkeypatch, provider_class, "execute_complete", [_transient_error()] * 2)
+        assert task.execute_complete(_fake_context(), event={}) is True
+        assert len(calls) == 3
+
+        for errors in ([_transient_error()] * 10, [RuntimeError("the execution failed")]):
+            _provider_raises(monkeypatch, provider_class, "execute_complete", errors)
+            with pytest.raises(AirflowFailException):
+                task.execute_complete(_fake_context(), event={})
+
+
+def _check_an_accepted_submission(monkeypatch, provider_class, attribute, waiting_task, poke_sensor):
+    """Issue #173 — the API accepted the submission (the provider has the id
+    of the execution): a transient error that follows fails fast, in the
+    deferrable waiting as in the poke sensor."""
+    from airflow.exceptions import AirflowFailException
+    for submit, accepted in (
+        (waiting_task.execute, "execution-1"), (poke_sensor.poke, "execution-1"),
+    ):
+        _provider_raises(monkeypatch, provider_class, "execute", [_transient_error()], **{attribute: accepted})
+        with pytest.raises(AirflowFailException):
+            submit(_fake_context())
+    _provider_raises(monkeypatch, provider_class, "execute", [_transient_error()])
+    assert poke_sensor.poke(_fake_context()) is None
+
 
 @google_only
 class TestCloudRunSentinel:
@@ -902,6 +1268,62 @@ class TestCloudRunSentinel:
         assert isinstance(task, CloudRunJobOperator)
         assert task.sentinel_path == f"gs://bucket/sentinels/starbake/{SENTINEL_SCOPE_TOKEN}.notready"
         assert task.deferrable is True
+
+    def _waiting_task(self, **options):
+        with _dag():
+            return self._job(dict(
+                self.GS_OPTIONS, use_gcloud="false", pre_load_sensor="true", pre_load_poke_interval="30",
+                pre_load_timeout="120", pre_load_sensor_soft_fail="true", **options,
+            )).sl_pre_load(domain="starbake", tables={"customers"})
+
+    @_SUBMISSION_ERRORS
+    def test_deferrable_submission_verdict(self, monkeypatch, error, transient):
+        from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
+        _check_the_submission_verdict(monkeypatch, CloudRunExecuteJobOperator, self._waiting_task(), error, transient)
+
+    def test_deferrable_resume_verdicts(self, monkeypatch):
+        from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
+        _check_the_resume_verdicts(monkeypatch, CloudRunExecuteJobOperator, self._waiting_task())
+
+    def test_an_accepted_submission_is_not_submitted_again(self, monkeypatch):
+        from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
+        sensor = self._waiting_task(pre_load_deferrable="false")
+        _check_an_accepted_submission(monkeypatch, CloudRunExecuteJobOperator, "operation", self._waiting_task(), sensor)
+
+    @pytest.mark.parametrize("refused", [True, False], ids=["refused", "succeeded then unavailable"])
+    def test_poke_sensor_through_the_provider(self, monkeypatch, refused):
+        """The provider reads the job back once its execution succeeded: an
+        error there must not submit the pre-load again, which would lose the
+        ack file that the execution deleted."""
+        from types import SimpleNamespace
+        from airflow.exceptions import AirflowFailException
+        from airflow.providers.google.cloud.operators import cloud_run as provider
+        submissions = []
+
+        def unavailable(*args, **kwargs):
+            raise _transient_error()
+
+        class Hook:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            get_job = unavailable
+
+            def execute_job(self, **kwargs):
+                submissions.append(kwargs)
+                if refused:
+                    unavailable()
+                execution = SimpleNamespace(task_count=1, succeeded_count=1, failed_count=0, job="job")
+                return SimpleNamespace(result=lambda timeout=None: execution)
+
+        monkeypatch.setattr(provider, "CloudRunHook", Hook)
+        sensor = self._waiting_task(pre_load_deferrable="false")
+        if refused:
+            assert sensor.poke(_fake_context()) is None
+        else:
+            with pytest.raises(AirflowFailException):
+                sensor.poke(_fake_context())
+        assert len(submissions) == 1
 
     def test_sync_operator_sentinel_precedence_over_retry_on_failure(self, monkeypatch):
         """retry_on_failure=true normally re-raises AND retry_on_failure=false
@@ -1135,6 +1557,42 @@ class TestDataprocSentinel:
         # execute-time (token-leak covered by the substitution test below)
         assert SENTINEL_SCOPE_TOKEN in json.dumps(task.job["spark_job"]["args"])
 
+    def _waiting_task(self):
+        from datetime import timedelta
+        from ai.starlake.airflow import PreLoadWait
+        from ai.starlake.airflow.gcp.starlake_airflow_dataproc_job import DataprocJobOperator
+        with _dag():
+            return DataprocJobOperator(
+                task_id="dataproc_preload", dataset=None, source=None, project_id="p", region="r",
+                job={"reference": {"project_id": "p", "job_id": "j"}, "placement": {"cluster_name": "c"}, "spark_job": {}},
+                preload=True, pre_load_wait=PreLoadWait("deferrable", 30, 120, True, 4, timedelta(seconds=30)),
+                sentinel_path=f"gs://bucket/sentinels/starbake/{SENTINEL_SCOPE_TOKEN}.notready",
+            )
+
+    @_SUBMISSION_ERRORS
+    def test_deferrable_submission_verdict(self, monkeypatch, error, transient):
+        from airflow.providers.google.cloud.operators.dataproc import DataprocSubmitJobOperator
+        _check_the_submission_verdict(monkeypatch, DataprocSubmitJobOperator, self._waiting_task(), error, transient)
+
+    def test_an_accepted_submission_is_not_submitted_again(self, monkeypatch):
+        """A Dataproc job is read back right after its submission (deferrable)
+        or while it runs (poke sensor)."""
+        from datetime import timedelta
+        from airflow.providers.google.cloud.operators.dataproc import DataprocSubmitJobOperator
+        from ai.starlake.airflow import PreLoadWait, StarlakeAirflowJob
+        from ai.starlake.job import TaskType
+        options = dict(DATAPROC_OPTIONS, **{SENTINEL_OPTION: "gs://bucket/sentinels"})
+        sentinel = f"gs://bucket/sentinels/starbake/{SENTINEL_SCOPE_TOKEN}.notready"
+        with _dag():
+            sensor = self._cluster(options).submit_starlake_job(
+                task_id="preload_task",
+                arguments=["preload", "--domain", "starbake", "--strategy", "imported", "--notReadySentinel", sentinel],
+                task_type=TaskType.PRELOAD,
+                sentinel_path=sentinel,
+                pre_load_wait=PreLoadWait("sensor", 30, 120, False, 0, timedelta(seconds=30)),
+            )
+        _check_an_accepted_submission(monkeypatch, DataprocSubmitJobOperator, "job_id", self._waiting_task(), sensor)
+
     def test_sync_operator_submits_the_rendered_job(self, monkeypatch):
         """Issue #162 — the job the sentinel preload submits is rendered like
         the job field Airflow rendered in place."""
@@ -1236,6 +1694,28 @@ class TestFargateSentinel:
         blank_run = {t.task_id.split(".")[-1]: t for t in blank}["check_starbake_incoming_files"]
         assert blank_run.overrides == baseline_run.overrides
         assert baseline_run.sentinel_path is None
+
+    def _waiting_task(self, **options):
+        with _dag():
+            return self._job(dict(
+                self.S3_OPTIONS, pre_load_sensor="true", pre_load_poke_interval="30",
+                pre_load_timeout="120", pre_load_sensor_soft_fail="true", **options,
+            )).sl_pre_load(domain="starbake", tables={"customers"})
+
+    @_SUBMISSION_ERRORS
+    def test_deferrable_submission_verdict(self, monkeypatch, error, transient):
+        from airflow.providers.amazon.aws.operators.ecs import EcsRunTaskOperator
+        _check_the_submission_verdict(monkeypatch, EcsRunTaskOperator, self._waiting_task(), error, transient)
+
+    def test_deferrable_resume_verdicts(self, monkeypatch):
+        from airflow.providers.amazon.aws.operators.ecs import EcsRunTaskOperator
+        _check_the_resume_verdicts(monkeypatch, EcsRunTaskOperator, self._waiting_task())
+
+    def test_an_accepted_submission_is_not_submitted_again(self, monkeypatch):
+        """An ECS task is read back once stopped (poke sensor)."""
+        from airflow.providers.amazon.aws.operators.ecs import EcsRunTaskOperator
+        sensor = self._waiting_task(pre_load_deferrable="false")
+        _check_an_accepted_submission(monkeypatch, EcsRunTaskOperator, "arn", self._waiting_task(), sensor)
 
     def test_gs_prefix_rejected_on_fargate(self):
         options = dict(FARGATE_OPTIONS, **{SENTINEL_OPTION: "gs://bucket/sentinels"})
