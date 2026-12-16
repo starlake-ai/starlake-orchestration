@@ -891,7 +891,23 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                             if not cron in most_frequent or cron.startswith('0 0') or get_cron_frequency(cron).days == 0:
                                 dates_range = scheduled_dates_range(cron, scheduled_date)
                             else:
-                                dates_range = scheduled_dates_range(cron, croniter(cron, scheduled_date.replace(hour=0, minute=0, second=0, microsecond=0)).get_next(datetime))
+                                # a most frequent cron waits for its tick of
+                                # the anchor's day, even a later one; without a
+                                # tick that day (a weekday schedule on a
+                                # weekend), its window runs from the period of
+                                # its latest tick up to the anchor, instead of
+                                # ending at a tick whose event does not exist
+                                # yet (issue #177). It ends at the anchor, not
+                                # at that tick: an event dated off the ticks,
+                                # by an override or by its publication for a
+                                # dataset scheduled by the data cycle, still
+                                # counts on the day off
+                                anchor_day = scheduled_date.replace(hour=0, minute=0, second=0, microsecond=0)
+                                tick_of_the_day = croniter(cron, anchor_day).get_next(datetime)
+                                if tick_of_the_day < anchor_day + timedelta(days=1):
+                                    dates_range = scheduled_dates_range(cron, tick_of_the_day)
+                                else:
+                                    dates_range = (scheduled_dates_range(cron, scheduled_date)[0], scheduled_date)
                             scheduled_date_to_check_min = dates_range[0]
                             scheduled_date_to_check_max = dates_range[1]
                             if not original_cron and previous_dag_checked > scheduled_date_to_check_min:
