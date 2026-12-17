@@ -79,7 +79,7 @@ def _completion_sensor(use_gcloud, poke_interval=None):
     job = _make_job(options)
     with _dag() as dag:
         job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-    return dag.get_task("load_customers_wait.load_customers_check_completion")
+    return dag.get_task("load_customers_wait.check_completion")
 
 
 # ---------------------------------------------------------------------------

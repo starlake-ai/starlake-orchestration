@@ -174,8 +174,8 @@ class TestImpersonationChainBareEmail:
         job = _make_job({"use_gcloud": "false", "cloud_run_async": "true"})
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        assert dag.get_task("load_customers_wait.load_customers").impersonation_chain == SA
-        assert dag.get_task("load_customers_wait.load_customers_check_completion").impersonation_chain == SA
+        assert dag.get_task("load_customers_wait.submit").impersonation_chain == SA
+        assert dag.get_task("load_customers_wait.check_completion").impersonation_chain == SA
 
     def test_preload_waiting_deferrable_operator(self):
         from ai.starlake.airflow.gcp.starlake_airflow_cloud_run_job import CloudRunJobOperator
@@ -234,8 +234,8 @@ class TestImpersonationChainBareEmail:
                 task_id="load_customers", domain="starbake", table="customers",
                 impersonation_chain=chain,
             )
-        assert dag.get_task("load_customers_wait.load_customers").impersonation_chain == chain
-        assert dag.get_task("load_customers_wait.load_customers_check_completion").impersonation_chain == chain
+        assert dag.get_task("load_customers_wait.submit").impersonation_chain == chain
+        assert dag.get_task("load_customers_wait.check_completion").impersonation_chain == chain
 
     def test_explicit_chain_kwarg_reaches_preload_deferrable(self):
         chain = ["sa1@p.iam.gserviceaccount.com", "sa2@p.iam.gserviceaccount.com"]
@@ -296,8 +296,8 @@ class TestImpersonationChainBareEmail:
         job = _make_job({"use_gcloud": "false", "cloud_run_async": "true"}, service_account=None)
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        assert dag.get_task("load_customers_wait.load_customers").impersonation_chain is None
-        assert dag.get_task("load_customers_wait.load_customers_check_completion").impersonation_chain is None
+        assert dag.get_task("load_customers_wait.submit").impersonation_chain is None
+        assert dag.get_task("load_customers_wait.check_completion").impersonation_chain is None
         job = _make_job(dict(SENSOR_OPTIONS, use_gcloud="false"), service_account=None)
         with _dag():
             task = job.sl_pre_load(domain="starbake", tables={"customers"})
@@ -321,9 +321,9 @@ class TestGcloudFragmentUnchanged:
         job = _make_job({"use_gcloud": "true", "cloud_run_async": "true"})
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        assert FLAG in dag.get_task("load_customers_wait.load_customers").bash_command
-        assert FLAG in dag.get_task("load_customers_wait.load_customers_check_completion").bash_command
-        assert FLAG in dag.get_task("load_customers_wait.load_customers_get_completion_status").bash_command
+        assert FLAG in dag.get_task("load_customers_wait.submit").bash_command
+        assert FLAG in dag.get_task("load_customers_wait.check_completion").bash_command
+        assert FLAG in dag.get_task("load_customers_wait.get_completion_status").bash_command
 
     def test_async_retry_on_failure_sensor_keeps_flag_on_both_probes(self):
         """Issue #105 — the retry flavor runs TWO `executions describe` probes
@@ -333,13 +333,13 @@ class TestGcloudFragmentUnchanged:
         job = _make_job({"use_gcloud": "true", "cloud_run_async": "true", "retry_on_failure": "true"})
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        assert dag.get_task("load_customers_wait.load_customers_check_completion").bash_command.count(FLAG) == 2
+        assert dag.get_task("load_customers_wait.check_completion").bash_command.count(FLAG) == 2
 
     def test_async_non_retry_sensor_single_probe_keeps_flag(self):
         job = _make_job({"use_gcloud": "true", "cloud_run_async": "true"})
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        assert dag.get_task("load_customers_wait.load_customers_check_completion").bash_command.count(FLAG) == 1
+        assert dag.get_task("load_customers_wait.check_completion").bash_command.count(FLAG) == 1
 
     def test_preload_waiting_gcloud_sensor_keeps_flag(self):
         job = _make_job(dict(SENSOR_OPTIONS, use_gcloud="true"))
@@ -356,9 +356,9 @@ class TestGcloudFragmentUnchanged:
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
         for task_id in (
-            "load_customers_wait.load_customers",
-            "load_customers_wait.load_customers_check_completion",
-            "load_customers_wait.load_customers_get_completion_status",
+            "load_customers_wait.submit",
+            "load_customers_wait.check_completion",
+            "load_customers_wait.get_completion_status",
         ):
             assert "--impersonate-service-account" not in dag.get_task(task_id).bash_command, task_id
         job = _make_job(dict(SENSOR_OPTIONS, use_gcloud="true"), service_account=None)

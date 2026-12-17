@@ -452,8 +452,8 @@ class TestFargateSlJobConstruction:
         job = self._make_job()
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        submission = dag.get_task("load_customers_wait.load_customers")
-        completion = dag.get_task("load_customers_wait.load_customers_check_completion")
+        submission = dag.get_task("load_customers_wait.submit")
+        completion = dag.get_task("load_customers_wait.check_completion")
         assert submission.preload is False
         assert completion.preload is False
 
@@ -461,9 +461,8 @@ class TestFargateSlJobConstruction:
         job = self._make_job()
         with _dag() as dag:
             job.sl_pre_load(domain="starbake", tables={"customers"})
-        submission, completion = (
-            dag.get_task(tid) for tid in sorted(dag.task_ids)
-        )
+        submission = dag.get_task("check_starbake_incoming_files_wait.submit")
+        completion = dag.get_task("check_starbake_incoming_files_wait.check_completion")
         assert submission.preload is True
         assert completion.preload is True
 
@@ -492,7 +491,7 @@ class TestCloudRunGcloudWrapperSelection:
         job = self._make_job()
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        status = dag.get_task("load_customers_wait.load_customers_get_completion_status")
+        status = dag.get_task("load_customers_wait.get_completion_status")
         assert "return_code=$?" in status.bash_command
         assert ACTIVE_EXIT in status.bash_command
         assert "# if [ $return_code -ne 0 ]; then" not in status.bash_command
@@ -501,7 +500,7 @@ class TestCloudRunGcloudWrapperSelection:
         job = self._make_job()
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        submission = dag.get_task("load_customers_wait.load_customers")
+        submission = dag.get_task("load_customers_wait.submit")
         # structural: the completion sensor pulls the execution name from it
         assert submission.do_xcom_push is True
 
@@ -510,7 +509,7 @@ class TestCloudRunGcloudWrapperSelection:
         with _dag() as dag:
             job.sl_pre_load(domain="starbake", tables={"customers"})
         status = next(
-            dag.get_task(tid) for tid in dag.task_ids if tid.endswith("_get_completion_status")
+            dag.get_task(tid) for tid in dag.task_ids if tid.endswith(".get_completion_status")
         )
         assert "return_code=$?" in status.bash_command
         assert "echo $return_code" in status.bash_command
@@ -523,7 +522,7 @@ class TestCloudRunGcloudWrapperSelection:
         job = self._make_job({"retry_on_failure": "true"})
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        sensor = dag.get_task("load_customers_wait.load_customers_check_completion")
+        sensor = dag.get_task("load_customers_wait.check_completion")
         assert "return_code=$?" not in sensor.bash_command
         assert "exit 2" in sensor.bash_command  # retry_exit_code protocol intact
 
@@ -574,7 +573,7 @@ class TestCloudRunGcloudWrapperSelection:
         job = self._make_job()
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        cmd = dag.get_task("load_customers_wait.load_customers_get_completion_status").bash_command
+        cmd = dag.get_task("load_customers_wait.get_completion_status").bash_command
         assert "--format='value(status.failedCount, status.cancelledCounts)'" in cmd
         assert "sed 's/[[:blank:]]//g'" in cmd
         assert "task_ids='" in cmd
