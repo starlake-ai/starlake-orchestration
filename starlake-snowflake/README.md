@@ -233,6 +233,7 @@ The root task of each `SnowflakeDag` contains a `StoredProcedureCall` that perfo
 1. Queries the Starlake audit table for the last successful run
 2. Guards against duplicate runs for the same scheduled date
 3. Validates each tracked upstream dataset for freshness
+   - A dependency whose cron skips the day of the scheduled date (a load from Monday to Saturday, for a Sunday run) is checked against its latest event, from the period of its latest tick up to the scheduled date (since 0.4.4, issue #177). It used to wait for its next tick, a later day, so the pipeline never ran for that day. On a day with a tick, the root task still waits for that tick, even a later one, when the dependency's cron is among the most frequent ones of the pipeline (the crons with the shortest interval between two ticks)
 4. Propagates the result via `SYSTEM$SET_RETURN_VALUE`:
    - Non-empty string (scheduled date) if all datasets are present
    - Empty string if any required dataset is missing

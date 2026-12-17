@@ -289,7 +289,25 @@ class SnowflakeDag(DAG):
                             if not cron in most_frequent or cron.startswith('0 0') or get_cron_frequency(cron).days == 0:
                                 dates_range = scheduled_dates_range(cron, scheduled_date)
                             else:
-                                dates_range = scheduled_dates_range(cron, croniter(cron, scheduled_date.replace(hour=0, minute=0, second=0, microsecond=0)).get_next(datetime))
+                                # a most frequent cron waits for its tick of
+                                # the anchor's day, even a later one; without a
+                                # tick that day (a weekday schedule on a
+                                # weekend), its window runs from the period of
+                                # its latest tick up to the anchor, instead of
+                                # ending at a tick whose event does not exist
+                                # yet (issue #177). The day and the ticks are
+                                # those of the wall clock of the job's
+                                # timezone, in which the crons run: a day of
+                                # 23 or 25 hours (DST) keeps its ticks
+                                job_zone = pytz.timezone(timezone)
+                                local_anchor = scheduled_date.astimezone(job_zone).replace(tzinfo=None)
+                                anchor_day = local_anchor.replace(hour=0, minute=0, second=0, microsecond=0)
+                                tick_of_the_day = croniter(cron, anchor_day).get_next(datetime)
+                                if tick_of_the_day < anchor_day + timedelta(days=1):
+                                    (tick_min, tick_max) = scheduled_dates_range(cron, tick_of_the_day)
+                                    dates_range = (job_zone.localize(tick_min), job_zone.localize(tick_max))
+                                else:
+                                    dates_range = (job_zone.localize(scheduled_dates_range(cron, local_anchor)[0]), scheduled_date)
                             scheduled_date_to_check_min = dates_range[0]
                             scheduled_date_to_check_max = max(scheduled_date, dates_range[1]) # we check the dataset events around the scheduled date
                             if not original_cron and previous_dag_checked > scheduled_date_to_check_min:
