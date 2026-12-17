@@ -1,7 +1,22 @@
 name: Build & Deploy Maven + PyPI for Snowflake orchestration module
 
+run-name: Deploy starlake-snowflake (${{ inputs.profile }})
+
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: >-
+          Where to publish: all = Maven Central and PyPI, py = PyPI only,
+          jar = Maven Central only. A version published with py gets its jar
+          later with jar, from the same commit: all would fail at PyPI, which
+          already has the version.
+        type: choice
+        options:
+          - all
+          - py
+          - jar
+        default: all
 
 env:
   JAVA_VERSION: 17
@@ -43,14 +58,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install setuptools wheel twine build
 
-      # 5️⃣ Jar and PyPI Deployment
+      # 5️⃣ Deployment: jar to Maven Central and/or Python package to PyPI, per the profile input
       - name: Deploy for Snowflake orchestration module
         run: |
-          PROFILE=all
+          PROFILE="$DEPLOY_PROFILE"
           MODULE=starlake-snowflake
           echo "Activating Maven profile: $PROFILE for module $MODULE"
-          mvn -B deploy -nsu -pl $MODULE -P $PROFILE
+          mvn -B deploy -nsu -pl $MODULE -P "$PROFILE"
         env:
+          DEPLOY_PROFILE: ${{ inputs.profile }}
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
           OSSRH_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
           OSSRH_TOKEN: ${{ secrets.SONATYPE_PASSWORD }}
