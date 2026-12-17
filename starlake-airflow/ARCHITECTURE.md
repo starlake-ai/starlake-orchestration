@@ -481,6 +481,8 @@ Every Starlake-wrapped operator inherits `StarlakeDatasetMixin` as first parent.
 
 Cloud Run and Fargate both support async execution using the same pattern: a `TaskGroup` containing an execution operator (fire-and-forget) chained to a completion sensor (polls until done). Dataproc is sync-only (TODO in code for async support).
 
+The group is `<task_id>_wait`, and its children are named by their role, since the group's prefix already carries the task id (issue #179): `submit` for the execution operator, `check_completion` for the sensor, `get_completion_status` for the status task of the Cloud Run gcloud path without `retry_on_failure` (`ASYNC_SUBMIT_TASK_ID`, `ASYNC_CHECK_COMPLETION_TASK_ID`, `ASYNC_COMPLETION_STATUS_TASK_ID` in `starlake_airflow_job.py`). The sensor and the status task read the execution from the XCom of `submit`. Repeating the task id in each child pushed the stat names of long load task ids past Airflow's 250-character limit: `ti.finish.<dag_id>.<task_id>.<state>`, which Airflow 2 initializes for every state when a task starts and Airflow 3.2 emits when it ends. The table name now appears once in each id. In a run still in progress at the upgrade, Airflow can run the new tasks again, the submission included: hence the README's advice to let the runs finish first.
+
 ### 4. Scheduled Date Injection
 
 All execution environments inject `--scheduledDate` for LOAD and TRANSFORM tasks using the same Jinja2 template body:

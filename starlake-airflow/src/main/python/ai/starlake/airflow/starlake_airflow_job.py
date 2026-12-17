@@ -152,6 +152,14 @@ SL_SCHEDULED_DATE_OVERRIDE_PARAM = "sl_scheduled_date_override"
 # pushed sl_data_interval_end the start task reads (issue #151).
 PREVIOUS_RUNS_CHECKED_LIMIT = 10
 
+# The children of the <task_id>_wait group of an asynchronous Cloud Run or
+# Fargate job, named by their role (issue #179): the group already carries the
+# job's task id, and repeating it in each child pushed the stat names of long
+# load task ids past Airflow's 250-character limit.
+ASYNC_SUBMIT_TASK_ID = "submit"
+ASYNC_CHECK_COMPLETION_TASK_ID = "check_completion"
+ASYNC_COMPLETION_STATUS_TASK_ID = "get_completion_status"
+
 def _carries_options(options: Any) -> bool:
     """Whether a sl_options payload carries at least one key in a section:
     merge_sl_options ignores anything else."""

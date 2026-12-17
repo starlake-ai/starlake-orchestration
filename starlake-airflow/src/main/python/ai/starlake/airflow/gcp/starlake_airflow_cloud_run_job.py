@@ -29,6 +29,7 @@ from ai.starlake.dataset import StarlakeDataset
 from ai.starlake.job import StarlakePreLoadStrategy, StarlakeSparkConfig, StarlakeExecutionEnvironment, TaskType
 
 from ai.starlake.airflow import StarlakeAirflowJob, StarlakeDatasetMixin, StarlakeCloudPreloadSensor, PreLoadWait
+from ai.starlake.airflow.starlake_airflow_job import ASYNC_SUBMIT_TASK_ID, ASYNC_CHECK_COMPLETION_TASK_ID, ASYNC_COMPLETION_STATUS_TASK_ID
 
 from ai.starlake.airflow.bash import StarlakeBashOperator, StarlakePreloadBashSensor
 
@@ -402,6 +403,12 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
             )
 
         if self.cloud_run_async: # asynchronous job
+            # issue #179 — the group already carries the job's task id: its
+            # children are named by their role only (submit, check_completion,
+            # get_completion_status). Repeating the task id in their ids
+            # pushed the ti.finish.<dag_id>.<task_id>.<state> stat names of
+            # long load task ids past Airflow's 250-character limit, which
+            # Cloud Composer turns into a task failure.
             with TaskGroup(group_id=f'{task_id}_wait') as task_completion_sensors:
                 if self.use_gcloud: # use gcloud
                     kwargs.update({'do_xcom_push': True})
@@ -425,13 +432,13 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
                         )
                         submission_extra = _sl_sentinel_scope_env_extra(kwargs)
                     job_task = BashOperator(
-                        task_id=task_id,
+                        task_id=ASYNC_SUBMIT_TASK_ID,
                         bash_command=submission_command,
                         **submission_extra,
                         **kwargs
                     )
                     # check job completion
-                    check_completion_id = task_id + '_check_completion'
+                    check_completion_id = ASYNC_CHECK_COMPLETION_TASK_ID
                     completion_sensor = GCloudRunJobCompletionSensor(
                         task_id=check_completion_id,
                         dataset=dataset if self.retry_on_failure else None,
@@ -448,7 +455,7 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
                         job_task >> completion_sensor
                     else:
                         # check job status
-                        get_completion_status_id = task_id + '_get_completion_status'
+                        get_completion_status_id = ASYNC_COMPLETION_STATUS_TASK_ID
                         source_task_id=job_task.task_id
                         bash_command = (f"value=`gcloud beta run jobs executions describe {{{{task_instance.xcom_pull(key=None, task_ids='{source_task_id}')}}}} --region {self.cloud_run_job_region} --project {self.project_id} --format='value(status.failedCount, status.cancelledCounts)' {self.impersonate_service_account}| sed 's/[[:blank:]]//g'`; test -z \"$value\"")
                         # story 6.3 (issue #92) — do_xcom_push is forced True
@@ -492,7 +499,7 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
                     container_overrides["args"] = arguments
                     job_overrides = {"container_overrides": [container_overrides]}
                     job_task = CloudRunJobOperator(
-                        task_id=task_id,
+                        task_id=ASYNC_SUBMIT_TASK_ID,
                         dataset=None,
                         source=self.source,
                         project_id=self.project_id,
@@ -508,7 +515,7 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
                         sentinel_path=sentinel_path,
                         **kwargs
                     )
-                    check_completion_id = task_id + '_check_completion'
+                    check_completion_id = ASYNC_CHECK_COMPLETION_TASK_ID
                     completion_sensor = CloudRunJobCompletionSensor(
                         task_id=check_completion_id,
                         dataset=dataset,

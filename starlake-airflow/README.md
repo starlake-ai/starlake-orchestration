@@ -891,6 +891,14 @@ Additional options may be specified to configure the **Cloud Run job**.
 
 If the execution has been parameterized to be **asynchronous**, an `airflow.sensors.base.BaseSensorOperator` will be instantiated to wait for the completion of the **Cloud Run job** execution.
 
+The asynchronous job is a `<task_id>_wait` task group whose children are named by their role: `<task_id>_wait.submit` submits the execution, `<task_id>_wait.check_completion` waits for it to complete and, on the gcloud path without `retry_on_failure`, `<task_id>_wait.get_completion_status` checks its status.
+
+**Behaviour change** (since 0.6.25, issue #179): the children used to repeat the task id (`<task_id>_wait.<task_id>`, `<task_id>_wait.<task_id>_check_completion`, `<task_id>_wait.<task_id>_get_completion_status`). With a long table name inside the two groups of the load template, their `ti.finish.<dag_id>.<task_id>.<state>` stat names went past Airflow's 250-character limit (254 characters for the sensor at `up_for_reschedule`, with a 38-character table name), and Cloud Composer failed the sensor although the job had succeeded. The task id now appears once in these ids, in the group's prefix. When upgrading:
+
+- pause the DAGs that run asynchronous Cloud Run or Fargate jobs and let their runs finish first. In a run still in progress, Airflow can mark the tasks under the old ids as removed and run the new ones: the job is then submitted again (a second load) and its asset event is emitted again;
+- update what refers to the old ids outside the DAG: an `ExternalTaskSensor` in another DAG, an `airflow tasks clear -t` pattern, alerts or dashboards on task ids or on `ti.finish.*` stat names;
+- the runs made before the upgrade keep the old ids in their history. To run one of them again, clear its `<task_id>_wait` group too: a `skip_or_start` task cleared alone would not find the pre-load's verdict, recorded under the old id, and would skip the loads.
+
 The following SVG diagrams illustrate key Cloud Run execution flows:
 
 ![Cloud Run execution paths](https://raw.githubusercontent.com/starlake-ai/starlake-orchestration/main/starlake-airflow/images/cloud-run-execution-paths.svg)
@@ -961,7 +969,7 @@ This class is a concrete implementation of `StarlakeAirflowJob` that overrides t
 Fargate supports two execution modes:
 
 - **Synchronous** -- the operator waits for the ECS task to complete (`fargate_async=False`)
-- **Asynchronous** -- the task is launched and an `EcsTaskStateSensor` polls for completion (`fargate_async=True`, default)
+- **Asynchronous** -- the task is launched and an `EcsTaskStateSensor` polls for completion (`fargate_async=True`, default). They form a `<task_id>_wait` task group: `<task_id>_wait.submit` launches the task and `<task_id>_wait.check_completion` waits for it. Before 0.6.25 (issue #179), they were `<task_id>_wait.<task_id>` and `<task_id>_wait.<task_id>_check_completion`: see the Cloud Run section for the upgrade
 
 #### Fargate job configuration
 

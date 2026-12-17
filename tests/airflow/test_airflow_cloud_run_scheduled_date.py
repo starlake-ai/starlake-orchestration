@@ -193,7 +193,7 @@ class TestCloudRunScheduledDateUnquoted:
         job = self._make_job()
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        cmd = dag.get_task("load_customers_wait.load_customers").bash_command
+        cmd = dag.get_task("load_customers_wait.submit").bash_command
         assert "--scheduledDate {{sl_scheduled_date" in cmd
         assert "--scheduledDate '{{" not in cmd
 
@@ -259,7 +259,7 @@ class TestCloudRunScheduledDateUnquoted:
         job = self._make_job({"use_gcloud": "false", "cloud_run_async": "true"})
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        op = dag.get_task("load_customers_wait.load_customers")
+        op = dag.get_task("load_customers_wait.submit")
         args = op.overrides["container_overrides"][0]["args"]
         _assert_unquoted(_scheduled_date_value(args))
 
@@ -351,7 +351,7 @@ class TestFargateScheduledDateUnquoted:
         job = self._make_job({"fargate_async": "true"})
         with _dag() as dag:
             job.sl_load(task_id="load_customers", domain="starbake", table="customers")
-        op = dag.get_task("load_customers_wait.load_customers")
+        op = dag.get_task("load_customers_wait.submit")
         command = op.overrides["containerOverrides"][0]["command"]
         _assert_unquoted(_scheduled_date_value(command))
 

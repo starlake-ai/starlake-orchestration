@@ -1232,11 +1232,11 @@ class TestCloudRunSentinel:
         with _dag():
             group = self._job(options).sl_pre_load(domain="starbake", tables={"customers"})
         tasks = {t.task_id.split(".")[-1]: t for t in group}
-        status = tasks["check_starbake_incoming_files_get_completion_status"]
+        status = tasks["get_completion_status"]
         assert "gcloud storage ls" in status.bash_command
         assert "gcloud storage rm" in status.bash_command
         assert "exit $return_code" in status.bash_command
-        submission = tasks["check_starbake_incoming_files"]
+        submission = tasks["submit"]
         assert SENTINEL_SCOPE_TOKEN not in submission.bash_command
         assert "${SL_SENTINEL_SCOPE_SAFE}" in submission.bash_command
         assert submission.append_env is True
@@ -1384,7 +1384,7 @@ class TestCloudRunSentinel:
         )
         with _dag():
             group = self._job(options).sl_pre_load(domain="starbake", tables={"customers"})
-        task = {t.task_id.split(".")[-1]: t for t in group}["check_starbake_incoming_files"]
+        task = {t.task_id.split(".")[-1]: t for t in group}["submit"]
         submitted = {}
 
         class FakeCloudRunHook:
@@ -1499,8 +1499,8 @@ class TestCloudRunSentinel:
         for task in tasks.values():
             task.render_template_fields(dict(context, dag=task.dag))
         expected = f"gs://bucket/dev/sentinels/starbake/{SENTINEL_SCOPE_TOKEN}.notready"
-        assert tasks["check_starbake_incoming_files_check_completion"].sentinel_path == expected
-        args = tasks["check_starbake_incoming_files"].overrides["container_overrides"][0]["args"]
+        assert tasks["check_completion"].sentinel_path == expected
+        args = tasks["submit"].overrides["container_overrides"][0]["args"]
         assert args[args.index("--notReadySentinel") + 1] == expected
 
 
@@ -1690,8 +1690,8 @@ class TestFargateSentinel:
             blank = self._job(dict(options, **{SENTINEL_OPTION: ""})).sl_pre_load(
                 domain="starbake", tables={"customers"}
             )
-        baseline_run = {t.task_id.split(".")[-1]: t for t in baseline}["check_starbake_incoming_files"]
-        blank_run = {t.task_id.split(".")[-1]: t for t in blank}["check_starbake_incoming_files"]
+        baseline_run = {t.task_id.split(".")[-1]: t for t in baseline}["submit"]
+        blank_run = {t.task_id.split(".")[-1]: t for t in blank}["submit"]
         assert blank_run.overrides == baseline_run.overrides
         assert baseline_run.sentinel_path is None
 
@@ -1784,8 +1784,8 @@ class TestFargateSentinel:
         with _dag():
             group = self._job(options).sl_pre_load(domain="starbake", tables={"customers"})
         tasks = {t.task_id.split(".")[-1]: t for t in group}
-        submission = tasks["check_starbake_incoming_files"]
-        completion = tasks["check_starbake_incoming_files_check_completion"]
+        submission = tasks["submit"]
+        completion = tasks["check_completion"]
         # the task ARN is an XComArg resolved at runtime — not under test here
         completion.task = "arn:task"
         context = dict(_fake_context(), params={"env": "dev"})
@@ -1828,10 +1828,10 @@ class TestFargateSentinel:
         with _dag():
             group = self._job(options).sl_pre_load(domain="starbake", tables={"customers"})
         tasks = {t.task_id.split(".")[-1]: t for t in group}
-        completion = tasks["check_starbake_incoming_files_check_completion"]
+        completion = tasks["check_completion"]
         assert completion.sentinel_path.endswith(".notready")
         assert completion.sentinel_aws_conn_id == "aws_default"
-        submission = tasks["check_starbake_incoming_files"]
+        submission = tasks["submit"]
         assert submission.sentinel_path == completion.sentinel_path
 
     def test_async_completion_sensor_transient_describe_error_pokes_again(self, monkeypatch):

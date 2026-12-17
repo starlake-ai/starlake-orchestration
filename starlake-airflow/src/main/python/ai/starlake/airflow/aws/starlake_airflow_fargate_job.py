@@ -23,6 +23,7 @@ from ai.starlake.dataset import StarlakeDataset
 from ai.starlake.job import StarlakePreLoadStrategy, StarlakeSparkConfig, StarlakeExecutionEnvironment, TaskType
 
 from ai.starlake.airflow import StarlakeAirflowJob, StarlakeDatasetMixin, StarlakeCloudPreloadSensor, PreLoadWait
+from ai.starlake.airflow.starlake_airflow_job import ASYNC_SUBMIT_TASK_ID, ASYNC_CHECK_COMPLETION_TASK_ID
 
 from ai.starlake.aws import StarlakeFargateHelper
 
@@ -240,9 +241,12 @@ class StarlakeAirflowFargateJob(StarlakeAirflowJob):
                 **kwargs
             )
         else:
+            # issue #179 — the group already carries the job's task id: its
+            # children are named by their role only (see the Cloud Run async
+            # group)
             with TaskGroup(group_id=f"{task_id}_wait") as task_completion_sensors:
                 run_task = FargateTaskOperator(
-                    task_id=task_id,
+                    task_id=ASYNC_SUBMIT_TASK_ID,
                     dataset=None,
                     source=self.source,
                     task_definition=fargate.task_definition,
@@ -259,7 +263,7 @@ class StarlakeAirflowFargateJob(StarlakeAirflowJob):
                     sentinel_path=sentinel_path,
                     **kwargs
                 )
-                check_completion_id = task_id + '_check_completion'
+                check_completion_id = ASYNC_CHECK_COMPLETION_TASK_ID
                 completion_sensor = FargateTaskStateSensor(
                     task_id=check_completion_id,
                     dataset=dataset,
