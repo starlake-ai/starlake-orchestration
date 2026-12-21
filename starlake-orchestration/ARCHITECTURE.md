@@ -349,9 +349,9 @@ Registry that discovers `AbstractOrchestration` subclasses via `importlib` and i
 | `sanitize_id(id)` | ASCII-only, replaces special chars with underscores |
 | `keep_ascii_only(text)` | Strips non-ASCII characters |
 | `is_valid_cron(cron_expr)` | Validates cron expression via croniter |
-| `get_cron_frequency(cron_expr)` | Returns `timedelta` between consecutive executions |
+| `get_cron_frequency(cron_expr, reference_time=None)` | Returns `timedelta` between consecutive executions: the gap between the next two after the wall clock, or with a reference time the shortest gap between the latest one at or before it and the next two, on its timezone's wall clock (issue #183) |
 | `sort_crons_by_frequency(cron_expressions)` | Groups and sorts crons by frequency |
-| `most_frequent_crons(all_crons)` | Returns crons with smallest interval |
+| `most_frequent_crons(all_crons, reference_time=None)` | Returns crons with smallest interval, measured around `reference_time` when given (the run's scheduled date in the start checks, issue #183) |
 | `sl_schedule(cron, start_time, format)` | Returns previous cron tick formatted |
 | `sl_cron_start_end_dates(cron_expr, start_time)` | Returns `sl_data_interval_start` and `sl_data_interval_end` |
 | `sl_scheduled_date(cron, ts)` | Returns end of cron interval for timestamp |

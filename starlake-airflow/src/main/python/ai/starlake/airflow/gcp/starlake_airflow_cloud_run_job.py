@@ -14,9 +14,13 @@
 # limitations under the License.
 #
 
+import concurrent.futures
+
 import copy
 
 import os
+
+import time
 
 from datetime import timedelta
 
@@ -29,7 +33,7 @@ from ai.starlake.dataset import StarlakeDataset
 from ai.starlake.job import StarlakePreLoadStrategy, StarlakeSparkConfig, StarlakeExecutionEnvironment, TaskType
 
 from ai.starlake.airflow import StarlakeAirflowJob, StarlakeDatasetMixin, StarlakeCloudPreloadSensor, PreLoadWait
-from ai.starlake.airflow.starlake_airflow_job import ASYNC_SUBMIT_TASK_ID, ASYNC_CHECK_COMPLETION_TASK_ID, ASYNC_COMPLETION_STATUS_TASK_ID
+from ai.starlake.airflow.starlake_airflow_job import ASYNC_SUBMIT_TASK_ID, ASYNC_CHECK_COMPLETION_TASK_ID, ASYNC_COMPLETION_STATUS_TASK_ID, StarlakeResilientTriggerMixin
 
 from ai.starlake.airflow.bash import StarlakeBashOperator, StarlakePreloadBashSensor
 
@@ -48,6 +52,7 @@ from ai.starlake.airflow.compat import (
 
 from airflow.providers.google.cloud.hooks.cloud_run import CloudRunHook
 from airflow.providers.google.cloud.operators.cloud_run import  CloudRunExecuteJobOperator
+from airflow.providers.google.cloud.triggers.cloud_run import CloudRunJobFinishedTrigger
 
 from google.cloud.run_v2.types import Execution
 from google.longrunning import operations_pb2
@@ -65,6 +70,54 @@ def _sl_sentinel_scope_env_extra(kwargs: dict) -> dict:
     env['SL_SENTINEL_SCOPE'] = StarlakeAirflowJob._SL_SENTINEL_SCOPE_JINJA
     kwargs.pop('append_env', None)
     return {'env': env, 'append_env': True}
+
+class StarlakeCloudRunJobFinishedTrigger(StarlakeResilientTriggerMixin, CloudRunJobFinishedTrigger):
+    """The provider's trigger of a Cloud Run execution, run again on a
+    transient error so that it polls the same execution (issue #175)."""
+
+    def _sl_before_rerun(self, spent: float) -> None:
+        # the provider's run counts its timeout from the start: the next run
+        # waits for what remains of it, and reports the timeout when nothing does
+        if self.timeout is not None:
+            self.timeout = max(self.timeout - spent, 0)
+
+def _sl_wait_for_accepted_cloud_run_execution(run_op: CloudRunExecuteJobOperator, error: Exception, started: float) -> None:
+    """Issue #175 — the provider raised while it waited for an execution the
+    API accepted, `started` (time.monotonic()) being when the operator was
+    executed. Its error does not tell a failed execution from a polling error
+    that outlasted the client's retries: the provider wraps the second one
+    too, with the message None when the execution then succeeded, and the
+    client reports the second one as a TimeoutError even without a timeout.
+    Whatever the error, the operation is read again until it is done, through
+    transient errors, and the verdict comes from it: returns when the
+    execution succeeded, raises when it failed or its state cannot be read.
+    The provider's own timeout (timeout_seconds), counted from `started`,
+    still ends the wait: a TimeoutError met once it has elapsed is raised
+    again, and the operation is not waited for past it."""
+    timeout = getattr(run_op, 'timeout_seconds', None)
+    deadline = None if timeout is None else started + timeout
+
+    def remaining() -> Optional[float]:
+        return None if deadline is None else deadline - time.monotonic()
+
+    if isinstance(error, (TimeoutError, concurrent.futures.TimeoutError)) and deadline is not None and remaining() <= 0:
+        raise error
+    operation = run_op.operation
+    polling_period = getattr(run_op, 'polling_period_seconds', None) or 10
+
+    def wait() -> None:
+        while not operation.done():
+            left = remaining()
+            if left is not None and left <= 0:
+                raise TimeoutError(f"the execution did not end within timeout_seconds ({timeout}s)")
+            time.sleep(polling_period if left is None else min(polling_period, left))
+
+    StarlakeAirflowJob._sl_wait_for_accepted_execution(wait)
+    failure = operation.exception()
+    if failure is not None:
+        raise AirflowException(failure)
+    # the provider's check of the tasks of the execution
+    run_op._fail_if_execution_failed(operation.result())
 
 class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
     """Airflow Starlake Cloud Run Job."""
@@ -372,14 +425,20 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
                     do_xcom_push=False,
                     **_common
                 )
+                started = time.monotonic()
                 try:
                     run_op.execute(context)
                 except Exception as e:
-                    if run_op.operation:
-                        # the job was submitted: it runs, or ran, so this is
-                        # not a refused submission (issue #173)
-                        raise AirflowException(f"Cloud Run job {run_op.job_name}: {e}") from e
-                    raise
+                    if not run_op.operation:
+                        raise
+                    # the job was submitted: it runs, or ran, so this is not
+                    # a refused submission (issue #173). Issue #175 — the same
+                    # execution is waited for again, instead of failing the
+                    # task on an error met while polling it
+                    try:
+                        _sl_wait_for_accepted_cloud_run_execution(run_op, e, started)
+                    except Exception as wait_error:
+                        raise AirflowException(f"Cloud Run job {run_op.job_name}: {wait_error}") from wait_error
                 return True
             kwargs.pop('retry_delay', None)
             kwargs.setdefault('retries', 0)
@@ -477,7 +536,12 @@ class StarlakeAirflowCloudRunJob(StarlakeAirflowJob):
                                 bash_command, sentinel_test, sentinel_rm,
                                 probe_setup=sentinel_probe,
                             )
-                            status_extra = dict(submission_extra)
+                            # issue #181 — the marker is read under the scope
+                            # of the submission, whose execution wrote it, not
+                            # under this task's own id
+                            status_env = dict(submission_extra['env'])
+                            status_env['SL_SENTINEL_SCOPE'] = StarlakeAirflowJob._sl_sentinel_scope_jinja(job_task.task_id)
+                            status_extra = dict(submission_extra, env=status_env)
                         else:
                             bash_command = StarlakeAirflowJob._sl_xcom_wrapped_command(bash_command, preload)
                         job_status = StarlakeBashOperator(
@@ -808,6 +872,15 @@ class CloudRunJobOperator(StarlakeDatasetMixin, CloudRunExecuteJobOperator):
                     raise e
                 return False
 
+    def defer(self, *args, **kwargs):
+        # issue #175 — a deferrable pre-load waits through a trigger that
+        # polls the same execution again after a transient error, instead of
+        # failing the attempt, whose retry would submit another execution
+        trigger = kwargs.get("trigger")
+        if self.preload and self.pre_load_wait is not None and type(trigger) is CloudRunJobFinishedTrigger:
+            kwargs["trigger"] = StarlakeCloudRunJobFinishedTrigger.sl_from(trigger)
+        return super().defer(*args, **kwargs)
+
     def execute_complete(self, context: Context, event: dict = None):
         # story 6.5 (issue #93) — deferrable pre-load waiting resume. Success →
         # truthy XCom (skip_or_start proceeds). A within-window failure
@@ -817,6 +890,12 @@ class CloudRunJobOperator(StarlakeDatasetMixin, CloudRunExecuteJobOperator):
         # through the #92 swallow.
         if not (self.preload and self.pre_load_wait is not None):
             return super().execute_complete(context, event)
+        wait_error = StarlakeAirflowJob._sl_wait_error_event(event)
+        if wait_error is not None:
+            # issue #175 — the trigger failed while it waited for the execution
+            return StarlakeAirflowJob._sl_wait_error_verdict(
+                context, self.pre_load_wait, self.task_id, bool(self.sentinel_path), wait_error
+            )
         resume = super().execute_complete
         try:
             if self.sentinel_path:
@@ -919,13 +998,16 @@ class CloudRunJobCompletionSensor(StarlakeDatasetMixin, BaseSensorOperator):
                 )
             if self.preload and self.sentinel_path:
                 # story 6.12 — consume-then-signal: sentinel present → falsy
-                # return_value XCom → skip_or_start skips downstream
+                # return_value XCom → skip_or_start skips downstream. Issue
+                # #181 — under the scope of the submission (source_task_id),
+                # whose execution wrote the marker
                 exists_fn, delete_fn = StarlakeAirflowJob._sl_gcs_sentinel_hook_handlers(
                     gcp_conn_id=self.gcp_conn_id,
                     impersonation_chain=self.impersonation_chain,
                 )()
                 ready = StarlakeAirflowJob._sl_sentinel_ready(
-                    self.sentinel_path, context, exists_fn, delete_fn
+                    self.sentinel_path, context, exists_fn, delete_fn,
+                    scope_task_id=self.source_task_id,
                 )
                 return PokeReturnValue(True, ready)
             return PokeReturnValue(True, True)

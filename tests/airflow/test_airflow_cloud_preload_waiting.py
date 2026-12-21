@@ -522,6 +522,22 @@ class TestFargatePreloadWaiting:
             options=options,
         )
 
+    @staticmethod
+    def _ecs_runs(monkeypatch, submitted=None, check=None):
+        """The poke's ECS run: the provider starts the task (`submitted` sees
+        the operator) and the closure waits for it (issue #175), the
+        provider's check of the stopped task being `check`."""
+        from airflow.providers.amazon.aws.operators.ecs import EcsRunTaskOperator
+
+        def execute(self, context):
+            if submitted:
+                submitted(self)
+            self.arn = "arn:aws:ecs:eu-west-1:123456789012:task/cluster/abc"
+
+        monkeypatch.setattr(EcsRunTaskOperator, "execute", execute)
+        monkeypatch.setattr(EcsRunTaskOperator, "_wait_for_task_ended", lambda self: None)
+        monkeypatch.setattr(EcsRunTaskOperator, "_check_success_task", check or (lambda self: None))
+
     def test_sensor_off_stays_one_shot(self):
         """Regression: no pre_load_sensor → the ordinary (non-sensor) task."""
         from ai.starlake.airflow import StarlakeCloudPreloadSensor
@@ -643,13 +659,18 @@ class TestFargatePreloadWaiting:
         job = self._make_job(dict(SENSOR_OPTIONS, pre_load_deferrable="false"))
         with _dag():
             sensor = job.sl_pre_load(domain="starbake", tables={"customers"})
-        monkeypatch.setattr(EcsRunTaskOperator, "execute", lambda self, context: None)
+        self._ecs_runs(monkeypatch)
         verdict = sensor.poke(context={})
         assert verdict.is_done is True and verdict.xcom_value is True
 
-        def boom(self, context):
+        def boom(self):
             raise RuntimeError("ECS task exited non-zero")
-        monkeypatch.setattr(EcsRunTaskOperator, "execute", boom)
+        self._ecs_runs(monkeypatch, check=boom)
+        assert sensor.poke(context={}) is None
+
+        def refused(self, context):
+            raise RuntimeError("no capacity")
+        monkeypatch.setattr(EcsRunTaskOperator, "execute", refused)
         assert sensor.poke(context={}) is None
 
     def test_sensor_payload_is_the_rendered_overrides(self, monkeypatch):
@@ -664,9 +685,9 @@ class TestFargatePreloadWaiting:
         assert sensor.sl_payload  # the ECS overrides dict
         seen = {}
 
-        def capture(self, context):
+        def capture(self):
             seen["overrides"] = self.overrides
-        monkeypatch.setattr(EcsRunTaskOperator, "execute", capture)
+        self._ecs_runs(monkeypatch, submitted=capture)
         rendered = {"containerOverrides": [{"command": ["rendered-by-airflow"]}]}
         sensor._submit_and_wait({}, rendered)
         assert seen["overrides"] is rendered
@@ -727,9 +748,9 @@ class TestFargatePreloadWaiting:
         assert isinstance(sensor, StarlakeCloudPreloadSensor)
         seen = {}
 
-        def capture(self, context):
+        def capture(self):
             seen["launch_type"] = self.launch_type
-        monkeypatch.setattr(EcsRunTaskOperator, "execute", capture)
+        self._ecs_runs(monkeypatch, submitted=capture)
         sensor._submit_and_wait({}, {})
         assert seen["launch_type"] == "EC2"
 

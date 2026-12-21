@@ -103,12 +103,19 @@ class SnowflakeDag(DAG):
 
         not_scheduled_streams = set() # set of streams which underlying datasets are not scheduled
 
-        most_frequent = set()
+        # the crons among which the root task picks the most frequent ones
+        # around the scheduled date (issue #183): those of the datasets it
+        # checks, and those of the most frequent datasets read through a
+        # stream, which it does not check but which are the most frequent
+        # ones when the DAG is built
+        tracked_crons = set()
 
         if not schedule and least_frequent_datasets:
             info(f"Least frequent datasets: {','.join(list(map(lambda x: x.sink, least_frequent_datasets)))}", dry_run=False)
             for dataset in least_frequent_datasets:
                 datasets.update({dataset.sink: (dataset.cron, dataset.freshness)})
+                if dataset.cron:
+                    tracked_crons.add(dataset.cron)
 
         if not_scheduled_datasets:
             info(f"Not scheduled datasets: {','.join(list(map(lambda x: x.sink, not_scheduled_datasets)))}", dry_run=False)
@@ -120,8 +127,9 @@ class SnowflakeDag(DAG):
 
         if most_frequent_datasets:
             info(f"Most frequent datasets: {','.join(list(map(lambda x: x.sink, most_frequent_datasets)))}", dry_run=False)
-            most_frequent = set(most_frequent_crons(list(map(lambda x: x.cron, most_frequent_datasets))))
             for dataset in most_frequent_datasets:
+                if dataset.cron:
+                    tracked_crons.add(dataset.cron)
                 if dataset.stream:
                     streams.add(f"SYSTEM$STREAM_HAS_DATA('{dataset.stream}')")
                 elif not schedule:
@@ -242,8 +250,16 @@ class SnowflakeDag(DAG):
 
                 data_cycle_freshness: Optional[timedelta] = None
                 if data_cycle and data_cycle.lower() != "none":
-                    # the freshness of the data cycle is the time delta between 2 iterations of its schedule
-                    data_cycle_freshness = get_cron_frequency(data_cycle)
+                    # the freshness of the data cycle is the time delta between 2 iterations of its schedule,
+                    # measured around the scheduled date, never from the wall clock (issue #183)
+                    data_cycle_freshness = get_cron_frequency(data_cycle, scheduled_date)
+
+                # the most frequent crons, measured around the scheduled date
+                # (issue #183), like on Airflow: from the wall clock of the DAG
+                # build, a weekday schedule was most frequent or not depending
+                # on the day it was built, and so was the window of its events
+                all_crons = {cron for cron in tracked_crons if is_valid_cron(cron)}
+                most_frequent = set(most_frequent_crons(list(all_crons), scheduled_date) or []) if all_crons else set()
 
                 for dataset, (original_cron, freshness) in datasets.items():
                     if not check_if_dataset_exists(session, dataset):
@@ -271,10 +287,10 @@ class SnowflakeDag(DAG):
                             # we check if the dataset is optional by comparing its freshness with that of the data cycle
                             # the freshness of a scheduled dataset is the time delta between 2 iterations of its schedule
                             # the freshness of a non scheduled dataset is defined by its freshness parameter
-                            optional = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron).total_seconds())) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
+                            optional = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron, scheduled_date).total_seconds())) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
                         if beyond_data_cycle_enabled:
                             # we check if the dataset scheduled date is allowed to be beyond the data cycle by comparing its freshness with that of the data cycle
-                            beyond_data_cycle_allowed = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron).total_seconds() + freshness)) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
+                            beyond_data_cycle_allowed = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron, scheduled_date).total_seconds() + freshness)) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
 
                     if optional:
                         info(f"Dataset {dataset} is optional, we skip it", dry_run=dry_run)
@@ -286,7 +302,7 @@ class SnowflakeDag(DAG):
                             (scheduled_date_to_check_min, scheduled_date_to_check_max) = data_cycle_window(data_cycle, scheduled_date)
                             info(f"Dataset {dataset} fires in every period of the data cycle {data_cycle}: its events are admitted within ({scheduled_date_to_check_min.strftime(datetime_format)}, {scheduled_date_to_check_max.strftime(datetime_format)}]", dry_run=dry_run)
                         else:
-                            if not cron in most_frequent or cron.startswith('0 0') or get_cron_frequency(cron).days == 0:
+                            if not cron in most_frequent or cron.startswith('0 0') or get_cron_frequency(cron, scheduled_date).days == 0:
                                 dates_range = scheduled_dates_range(cron, scheduled_date)
                             else:
                                 # a most frequent cron waits for its tick of

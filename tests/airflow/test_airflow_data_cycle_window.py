@@ -295,18 +295,23 @@ class TestDataCycleWindow:
 
     @pytest.mark.parametrize("month", range(1, 13))
     def test_the_verdicts_do_not_depend_on_the_month_the_start_task_runs_in(self, monkeypatch, month):
-        """get_cron_frequency measures the gap between the next two ticks from
+        """get_cron_frequency measured the gap between the next two ticks from
         the wall clock: on the 2nd of a month, 29 days plus a freshness of two
         days for the monthly delivery against 31 days for the monthly cycle in
         December, against 28 days in January. The beyond-data-cycle widening
         therefore depended on the month; the data-cycle window does not. The
-        wall clock is emulated on the 2nd of each month."""
+        wall clock is emulated on the 2nd of each month, for the calls that
+        measure from it: since issue #183, the start task measures around the
+        anchor."""
         from croniter import croniter
         from ai.starlake.airflow import starlake_airflow_job as job_module
+        from ai.starlake.common import get_cron_frequency as measured
 
         now = at(2026, month, 2, 7)
 
-        def get_cron_frequency(cron):
+        def get_cron_frequency(cron, reference_time=None):
+            if reference_time is not None:
+                return measured(cron, reference_time)
             ticks = croniter(cron, now)
             first = ticks.get_next(datetime)
             return ticks.get_next(datetime) - first
