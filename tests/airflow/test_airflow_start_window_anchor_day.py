@@ -56,18 +56,19 @@ OPTIONS = [
     pytest.param({"options": {}}, id="no-data-cycle"),
 ]
 
-# Which crons count as most frequent depends on the wall clock
-# (get_cron_frequency measures the gap between the next two ticks from now):
-# B and C are as frequent as A on most days, not when their next two ticks
-# straddle their day off. Both classifications give the same verdicts on the
-# days without a tick (not on the days whose tick comes after the anchor): a
-# most frequent cron's window runs up to the anchor, any other one's ends at
-# its latest tick.
-def all_most_frequent(crons):
+# Which crons count as most frequent used to depend on the wall clock: B and C
+# were as frequent as A on most days, not when their next two ticks straddled
+# their day off. Since issue #183, the frequencies are measured around the
+# anchor, and the three crons are most frequent every day (see
+# test_airflow_most_frequent_anchor.py). Both classifications are pinned here:
+# they give the same verdicts on the days without a tick (not on the days whose
+# tick comes after the anchor), a most frequent cron's window running up to the
+# anchor, any other one's ending at its latest tick.
+def all_most_frequent(crons, reference_time=None):
     return sorted(crons)
 
 
-def every_day_only(crons):
+def every_day_only(crons, reference_time=None):
     return [EVERY_DAY]
 
 

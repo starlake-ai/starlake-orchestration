@@ -30,6 +30,7 @@ from ai.starlake.gcp import StarlakeDataprocClusterConfig, StarlakeDataprocMaste
 from ai.starlake.job import StarlakePreLoadStrategy, StarlakeSparkConfig, StarlakeExecutionEnvironment, TaskType
 
 from ai.starlake.airflow import StarlakeAirflowJob, StarlakeAirflowOptions, StarlakeDatasetMixin, StarlakeCloudPreloadSensor, PreLoadWait
+from ai.starlake.airflow.starlake_airflow_job import StarlakeResilientTriggerMixin
 
 from ai.starlake.airflow.compat import BaseOperator, TriggerRule, ti_xcom_push
 
@@ -468,6 +469,25 @@ class StarlakeAirflowDataprocJob(StarlakeAirflowJob):
         return StarlakeExecutionEnvironment.DATAPROC
 
 from airflow.providers.google.cloud.operators.dataproc import DataprocSubmitJobOperator
+from airflow.providers.google.cloud.triggers.dataproc import DataprocSubmitTrigger
+
+class StarlakeDataprocSubmitTrigger(StarlakeResilientTriggerMixin, DataprocSubmitTrigger):
+    """The provider's trigger of a Dataproc job, run again on a transient
+    error so that it polls the same job (issue #175)."""
+
+    async def _sl_cancelled(self) -> None:
+        # the provider's run cancels the job when the trigger is cancelled
+        # (cancel_on_kill), unless the triggerer calls its on_kill instead:
+        # Airflow 3.3+, where the provider has no safe_to_cancel
+        safe_to_cancel = getattr(self, "safe_to_cancel", None)
+        if safe_to_cancel is None or not (self.job_id and self.cancel_on_kill):
+            return
+        try:
+            if await safe_to_cancel():
+                self.log.info("Cancelling the job: %s", self.job_id)
+                self.get_sync_hook().cancel_job(job_id=self.job_id, project_id=self.project_id, region=self.region)
+        except Exception as e:
+            self.log.error("Failed to cancel the job: %s with error : %s", self.job_id, e)
 
 class DataprocJobOperator(StarlakeDatasetMixin, DataprocSubmitJobOperator):
     """Dataproc Job Operator"""
@@ -559,8 +579,14 @@ class DataprocJobOperator(StarlakeDatasetMixin, DataprocSubmitJobOperator):
             # the same waiting verdict as the resume phase, so soft_fail is
             # honored whichever phase the terminal attempt fails in.
             try:
-                return super().execute(context)
+                super().execute(context)
             except Exception as e:
+                if self.job_id and StarlakeAirflowJob._sl_is_transient_api_error(e):
+                    # issue #175 — the job was submitted, then a transient
+                    # error met the provider's first read of its state: the
+                    # same job is waited for, as another one could lose its
+                    # verdict
+                    self._sl_wait_for_submitted_job()
                 if self.sentinel_path:
                     # story 6.12 — 'not ready' exits 0 in sentinel mode: an
                     # engine failure is REAL → fail fast, do not burn the
@@ -570,6 +596,12 @@ class DataprocJobOperator(StarlakeDatasetMixin, DataprocSubmitJobOperator):
                 return StarlakeAirflowJob._sl_deferrable_wait_failure(
                     context, self.pre_load_wait, self.task_id, e
                 )
+            # issue #176 — reached only when the provider did not defer: it
+            # found the job already DONE right after submitting it, and returned
+            # its id. The verdict that execute_complete applies on resume is
+            # applied here, or the job id became the return_value XCom, which
+            # skip_or_start reads as a failure, and the marker was left unread
+            return self._sl_pre_load_success_verdict(context)
         try:
             job_id = super().execute(context)
             if self.preload and self.sentinel_path:
@@ -595,6 +627,31 @@ class DataprocJobOperator(StarlakeDatasetMixin, DataprocSubmitJobOperator):
                 ti_xcom_push(context, key="return_value", value=False)
             raise e
 
+    def _sl_wait_for_submitted_job(self):
+        """Defers to the trigger that polls the submitted job (issue #175),
+        built as the provider builds it."""
+        self.defer(
+            trigger=StarlakeDataprocSubmitTrigger(
+                job_id=self.job_id,
+                project_id=self.project_id,
+                region=self.region,
+                gcp_conn_id=self.gcp_conn_id,
+                impersonation_chain=self.impersonation_chain,
+                polling_interval_seconds=self.polling_interval_seconds,
+                cancel_on_kill=self.cancel_on_kill,
+            ),
+            method_name="execute_complete",
+        )
+
+    def defer(self, *args, **kwargs):
+        # issue #175 — a deferrable pre-load waits through a trigger that
+        # polls the same job again after a transient error, instead of failing
+        # the attempt, whose retry would submit another job
+        trigger = kwargs.get("trigger")
+        if self.preload and self.pre_load_wait is not None and type(trigger) is DataprocSubmitTrigger:
+            kwargs["trigger"] = StarlakeDataprocSubmitTrigger.sl_from(trigger)
+        return super().defer(*args, **kwargs)
+
     def execute_complete(self, context, event=None):
         # story 6.5 (issue #93) — deferrable pre-load waiting resume. Success →
         # truthy XCom (skip_or_start proceeds). A within-window failure
@@ -603,6 +660,12 @@ class DataprocJobOperator(StarlakeDatasetMixin, DataprocSubmitJobOperator):
         # attempt maps to a skip (soft_fail) or a hard failure.
         if not (self.preload and self.pre_load_wait is not None):
             return super().execute_complete(context, event)
+        wait_error = StarlakeAirflowJob._sl_wait_error_event(event)
+        if wait_error is not None:
+            # issue #175 — the trigger failed while it waited for the job
+            return StarlakeAirflowJob._sl_wait_error_verdict(
+                context, self.pre_load_wait, self.task_id, bool(self.sentinel_path), wait_error
+            )
         try:
             super().execute_complete(context, event)
         except Exception as e:
@@ -613,6 +676,13 @@ class DataprocJobOperator(StarlakeDatasetMixin, DataprocSubmitJobOperator):
             return StarlakeAirflowJob._sl_deferrable_wait_failure(
                 context, self.pre_load_wait, self.task_id, e
             )
+        return self._sl_pre_load_success_verdict(context)
+
+    def _sl_pre_load_success_verdict(self, context):
+        """The verdict of a deferrable pre-load whose job succeeded, whether
+        the provider deferred (execute_complete) or found the job already done
+        at submission (execute, issue #176): True, or with the sentinel the
+        marker consumed."""
         if self.sentinel_path:
             # story 6.12 — successful terminal state: consume the sentinel;
             # NOT READY maps to the existing retries-as-poke raise

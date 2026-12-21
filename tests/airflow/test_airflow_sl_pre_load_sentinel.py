@@ -618,14 +618,20 @@ class TestCloudOperatorsSourceContract:
     def test_only_a_refused_submission_spends_one_attempt(self, module):
         """Issue #173 — of the two phases of the deferrable waiting, the
         submission classifies the error; the resume, whose execution ran,
-        always fails fast."""
+        always fails fast. Issue #175 — Dataproc's submission first waits
+        for the accepted job on a transient error of its first read."""
         import os
         import re
         import ai.starlake.airflow as pkg
         with open(os.path.join(os.path.dirname(pkg.__file__), module)) as f:
             source = f.read()
+        first_read = (
+            r"\s+if self\.job_id and StarlakeAirflowJob\._sl_is_transient_api_error\(e\):\n"
+            r"(?:\s+#.*\n)+\s+self\._sl_wait_for_submitted_job\(\)\n"
+        )
+        assert len(re.findall(r"except Exception as e:\n" + first_read, source)) == (module.endswith("dataproc_job.py"))
         verdicts = re.findall(
-            r"except Exception as e:\n\s+if self\.sentinel_path:\n(?:\s+#.*\n)+"
+            r"except Exception as e:\n(?:" + first_read + r")?\s+if self\.sentinel_path:\n(?:\s+#.*\n)+"
             r"\s+StarlakeAirflowJob\.(\w+)\(self\.task_id, e(, accepted=bool\(self\.\w+\))?\)\n"
             r"\s+return StarlakeAirflowJob\._sl_deferrable_wait_failure\(",
             source,
@@ -1088,14 +1094,21 @@ def _check_the_resume_verdicts(monkeypatch, provider_class, task):
                 task.execute_complete(_fake_context(), event={})
 
 
-def _check_an_accepted_submission(monkeypatch, provider_class, attribute, waiting_task, poke_sensor):
+def _check_an_accepted_submission(monkeypatch, provider_class, attribute, waiting_task, poke_sensor, accepted="execution-1", waited_for=None):
     """Issue #173 — the API accepted the submission (the provider has the id
-    of the execution): a transient error that follows fails fast, in the
-    deferrable waiting as in the poke sensor."""
-    from airflow.exceptions import AirflowFailException
-    for submit, accepted in (
-        (waiting_task.execute, "execution-1"), (poke_sensor.poke, "execution-1"),
-    ):
+    of the execution, `accepted`): a transient error that follows fails fast,
+    in the deferrable waiting as in the poke sensor. Issue #175 — unless the
+    deferrable waiting waits for the same execution through a trigger of the
+    class named `waited_for` (Dataproc's, whose provider reads the job before
+    it defers)."""
+    from airflow.exceptions import AirflowFailException, TaskDeferred
+    if waited_for is not None:
+        _provider_raises(monkeypatch, provider_class, "execute", [_transient_error()], **{attribute: accepted})
+        with pytest.raises(TaskDeferred) as exc_info:
+            waiting_task.execute(_fake_context())
+        assert type(exc_info.value.trigger).__name__ == waited_for
+        assert exc_info.value.trigger.serialize()[1][attribute] == accepted
+    for submit in (poke_sensor.poke,) if waited_for is not None else (waiting_task.execute, poke_sensor.poke):
         _provider_raises(monkeypatch, provider_class, "execute", [_transient_error()], **{attribute: accepted})
         with pytest.raises(AirflowFailException):
             submit(_fake_context())
@@ -1286,17 +1299,22 @@ class TestCloudRunSentinel:
         _check_the_resume_verdicts(monkeypatch, CloudRunExecuteJobOperator, self._waiting_task())
 
     def test_an_accepted_submission_is_not_submitted_again(self, monkeypatch):
+        """The poke sensor reads the operation again once the provider failed
+        while it waited for it (issue #175): here, a failed execution."""
         from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
         sensor = self._waiting_task(pre_load_deferrable="false")
-        _check_an_accepted_submission(monkeypatch, CloudRunExecuteJobOperator, "operation", self._waiting_task(), sensor)
+        failed = SimpleNamespace(done=lambda: True, exception=lambda: RuntimeError("the execution failed"))
+        _check_an_accepted_submission(
+            monkeypatch, CloudRunExecuteJobOperator, "operation", self._waiting_task(), sensor, accepted=failed,
+        )
 
     @pytest.mark.parametrize("refused", [True, False], ids=["refused", "succeeded then unavailable"])
     def test_poke_sensor_through_the_provider(self, monkeypatch, refused):
         """The provider reads the job back once its execution succeeded: an
         error there must not submit the pre-load again, which would lose the
-        ack file that the execution deleted."""
+        ack file that the execution deleted. The verdict comes from the
+        execution, read again (issue #175)."""
         from types import SimpleNamespace
-        from airflow.exceptions import AirflowFailException
         from airflow.providers.google.cloud.operators import cloud_run as provider
         submissions = []
 
@@ -1314,15 +1332,20 @@ class TestCloudRunSentinel:
                 if refused:
                     unavailable()
                 execution = SimpleNamespace(task_count=1, succeeded_count=1, failed_count=0, job="job")
-                return SimpleNamespace(result=lambda timeout=None: execution)
+                return SimpleNamespace(
+                    result=lambda timeout=None: execution, done=lambda: True, exception=lambda timeout=None: None,
+                )
 
         monkeypatch.setattr(provider, "CloudRunHook", Hook)
         sensor = self._waiting_task(pre_load_deferrable="false")
+        store = {"marker"}
+        sensor._sentinel_handlers = lambda: ((lambda p: p in store), (lambda p: store.discard(p)))
         if refused:
             assert sensor.poke(_fake_context()) is None
         else:
-            with pytest.raises(AirflowFailException):
-                sensor.poke(_fake_context())
+            # the execution succeeded and wrote no marker: ready
+            verdict = sensor.poke(_fake_context())
+            assert verdict.is_done is True and verdict.xcom_value is True
         assert len(submissions) == 1
 
     def test_sync_operator_sentinel_precedence_over_retry_on_failure(self, monkeypatch):
@@ -1591,7 +1614,10 @@ class TestDataprocSentinel:
                 sentinel_path=sentinel,
                 pre_load_wait=PreLoadWait("sensor", 30, 120, False, 0, timedelta(seconds=30)),
             )
-        _check_an_accepted_submission(monkeypatch, DataprocSubmitJobOperator, "job_id", self._waiting_task(), sensor)
+        _check_an_accepted_submission(
+            monkeypatch, DataprocSubmitJobOperator, "job_id", self._waiting_task(), sensor,
+            waited_for="StarlakeDataprocSubmitTrigger",
+        )
 
     def test_sync_operator_submits_the_rendered_job(self, monkeypatch):
         """Issue #162 — the job the sentinel preload submits is rendered like

@@ -136,14 +136,18 @@ class FakeSession:
 
 def pin_wall_clock(monkeypatch, now: datetime) -> None:
     """get_cron_frequency measures the gap between the next two ticks of a
-    cron from the wall clock: the DAG build (the computed cron, the most
-    frequent crons) and the root task (optional, beyond_data_cycle) read it.
-    It is emulated at `now`; the root task's closure captures the emulation,
-    since SnowflakeDag imports get_cron_frequency when it is built."""
+    cron from the wall clock when it is given no reference time: the DAG
+    build (the computed cron) reads it. It is emulated at `now`; the root
+    task's closure captures the emulation, since SnowflakeDag imports
+    get_cron_frequency when it is built. The root task measures around the
+    scheduled date (issue #183): those calls are not emulated."""
     from croniter import croniter
     from ai.starlake import common
+    measured = common.get_cron_frequency
 
-    def get_cron_frequency(cron):
+    def get_cron_frequency(cron, reference_time=None):
+        if reference_time is not None:
+            return measured(cron, reference_time)
         if not common.is_valid_cron(cron):
             raise ValueError(f"Invalid cron expression: {cron}")
         ticks = croniter(cron, now)

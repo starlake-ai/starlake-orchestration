@@ -832,12 +832,16 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
 
                 data_cycle_freshness = None
                 if self.data_cycle:
-                    # the freshness of the data cycle is the time delta between 2 iterations of its schedule
-                    data_cycle_freshness = get_cron_frequency(self.data_cycle)
+                    # the freshness of the data cycle is the time delta between 2 iterations of its schedule,
+                    # measured around the anchor, never from the wall clock (issue #183)
+                    data_cycle_freshness = get_cron_frequency(self.data_cycle, scheduled_date)
 
                 print(f"Start date is {ts.strftime(sl_timestamp_format)} and scheduled date is {scheduled_date.strftime(sl_timestamp_format)}")
 
-                # we retrieve the most frequent cron(s)
+                # we retrieve the most frequent cron(s), measured around the
+                # anchor: from the wall clock, a weekday schedule was most
+                # frequent or not depending on when the start task ran, and so
+                # was the window of its events (issue #183)
                 all_crons = set()
                 most_frequent = set()
                 for dataset in datasets:
@@ -846,7 +850,7 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                     if cron:
                         all_crons.add(cron)
                 if all_crons and len(all_crons) > 0:
-                    most_frequent = set(most_frequent_crons(all_crons))
+                    most_frequent = set(most_frequent_crons(all_crons, scheduled_date))
 
                 # we check the datasets
                 for dataset in datasets:
@@ -881,10 +885,10 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                             # we check if the dataset is optional by comparing its freshness with that of the data cycle
                             # the freshness of a scheduled dataset is the time delta between 2 iterations of its schedule
                             # the freshness of a non scheduled dataset is defined by its freshness parameter
-                            optional = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron).total_seconds())) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
+                            optional = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron, scheduled_date).total_seconds())) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
                         if self.beyond_data_cycle_enabled:
                             # we check if the dataset scheduled date is allowed to be beyond the data cycle by comparing its freshness with that of the data cycle
-                            beyond_data_cycle_allowed = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron).total_seconds() + freshness)) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
+                            beyond_data_cycle_allowed = (original_scheduled and abs(data_cycle_freshness.total_seconds()) < abs(get_cron_frequency(original_cron, scheduled_date).total_seconds() + freshness)) or (not original_scheduled and abs(data_cycle_freshness.total_seconds()) < freshness)
                     found = False
                     if optional:
                         print(f"Dataset {dataset.uri} is optional, we skip it")
@@ -896,7 +900,7 @@ class StarlakeAirflowJob(IStarlakeJob[BaseOperator, Dataset], StarlakeAirflowOpt
                             scheduled_date_to_check_min, scheduled_date_to_check_max = data_cycle_window(self.data_cycle, scheduled_date)
                             print(f"Dataset {dataset.uri} fires in every period of the data cycle {self.data_cycle}: its events are admitted within ({scheduled_date_to_check_min}, {scheduled_date_to_check_max}]")
                         else:
-                            if not cron in most_frequent or cron.startswith('0 0') or get_cron_frequency(cron).days == 0:
+                            if not cron in most_frequent or cron.startswith('0 0') or get_cron_frequency(cron, scheduled_date).days == 0:
                                 dates_range = scheduled_dates_range(cron, scheduled_date)
                             else:
                                 # a most frequent cron waits for its tick of
@@ -1388,6 +1392,17 @@ fi
     #: dag+run-only scope makes them share (and cross-consume) one marker.
     _SL_SENTINEL_SCOPE_JINJA = "{{ ti.dag_id }}__{{ ti.task_id }}__{{ run_id }}"
 
+    @classmethod
+    def _sl_sentinel_scope_jinja(cls, task_id: Optional[str] = None) -> str:
+        """The SL_SENTINEL_SCOPE env value of a bash task: the scope of the
+        task itself, or with `task_id` the scope of that task (issue #181).
+        The status task of an asynchronous job reads the marker the
+        submission's execution wrote, under the submission's scope. A task id
+        holds only [A-Za-z0-9_.-] (and letters), never Jinja markup."""
+        if not task_id:
+            return cls._SL_SENTINEL_SCOPE_JINJA
+        return "{{ ti.dag_id }}__" + task_id + "__{{ run_id }}"
+
     #: Flat-wrapper sanitizer line (story 6.4 rules: no nested bash -c, no
     #: set -e). Same whitelist as sanitize_scope, but tr is BYTE-wise while
     #: the python sanitizer is CHARACTER-wise: a multi-byte (non-ASCII)
@@ -1402,8 +1417,12 @@ fi
     )
 
     @classmethod
-    def _sl_sentinel_scope_parts(cls, context) -> tuple:
+    def _sl_sentinel_scope_parts(cls, context, task_id: Optional[str] = None) -> tuple:
         """Resolve the (dag_id, task_id, run_id) scope parts from the context.
+
+        `task_id`, when given, replaces the task id of the context: the
+        completion sensor of an asynchronous job reads the marker under the
+        scope of the submission whose execution wrote it (issue #181).
 
         dag_id is REQUIRED in the scope: run_id is only unique WITHIN one
         DAG — two generated DAGs covering the same domain on the same
@@ -1417,7 +1436,8 @@ fi
         dag_id = getattr(ti, "dag_id", None)
         if not dag_id:
             dag_id = getattr(context.get("dag", None), "dag_id", None)
-        task_id = getattr(ti, "task_id", None)
+        if not task_id:
+            task_id = getattr(ti, "task_id", None)
         if not task_id:
             task_id = getattr(context.get("task", None), "task_id", None)
         run_id = context.get("run_id", None)
@@ -1453,12 +1473,15 @@ fi
         return walk(payload)
 
     @classmethod
-    def _sl_sentinel_ready(cls, sentinel_path: str, context, exists_fn, delete_fn) -> bool:
+    def _sl_sentinel_ready(cls, sentinel_path: str, context, exists_fn, delete_fn, scope_task_id: Optional[str] = None) -> bool:
         """Consume-then-signal verdict after a SUCCESSFUL preload run:
         substitute the run scope into the polled path, then check-and-consume
         the marker. ``True`` = READY (proceed), ``False`` = NOT READY (the
-        marker was deleted FIRST — no stale positives on the next check)."""
-        scope_parts = cls._sl_sentinel_scope_parts(context)
+        marker was deleted FIRST — no stale positives on the next check).
+
+        `scope_task_id` is the task that submitted the execution, when it is
+        not the task that reads the verdict (issue #181)."""
+        scope_parts = cls._sl_sentinel_scope_parts(context, scope_task_id)
         path = substitute_scope(sentinel_path, *scope_parts)
         return consume_sentinel(
             path,
@@ -1539,8 +1562,10 @@ fi
         names = {f"{base.__module__}.{base.__qualname__}" for base in type(error).__mro__}
         if not names.isdisjoint(cls._SL_TRANSIENT_API_ERRORS):
             return cls._SL_GRPC_CREDENTIALS_FAILURE not in str(error)
-        if "botocore.exceptions.ClientError" in names:
-            response = getattr(error, "response", None) or {}
+        if "botocore.exceptions.ClientError" in names or "botocore.exceptions.WaiterError" in names:
+            # a waiter that met an error response raises a WaiterError that
+            # carries it as its last response (issue #175)
+            response = getattr(error, "response", None) or getattr(error, "last_response", None) or {}
             code = (response.get("Error") or {}).get("Code")
             status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
             return code in cls._SL_TRANSIENT_AWS_CODES or status == 429 or (isinstance(status, int) and status >= 500)
@@ -1588,6 +1613,93 @@ fi
                 logging.getLogger(__name__).warning(f"Transient cloud API error, next try in {delay}s: {e}")
                 time.sleep(delay)
         return call()
+
+    #: Seconds waited before reading again the state of an execution the cloud
+    #: API accepted, after a transient error met while waiting for it (issue
+    #: #175). Errors in a row over about nine minutes end the wait.
+    _SL_WAIT_RETRY_DELAYS = (10, 30, 60, 120, 300)
+
+    #: The key of the event that a pre-load trigger fires when waiting for
+    #: the execution failed (issue #175).
+    SL_WAIT_ERROR_EVENT_KEY = "sl_wait_error"
+
+    @classmethod
+    def _sl_next_wait_retry(cls, failures: int, waited: float) -> Optional[tuple]:
+        """After an error while waiting for an accepted execution (issue
+        #175): `(delay, failures)`, the seconds to wait before waiting for it
+        again and the count of errors in a row, or None when they have lasted
+        too long. `failures` counts the errors in a row before this one, and
+        `waited` is how long the failed wait lasted: a wait longer than the
+        longest delay read the state without error for a while, so the count
+        starts again."""
+        if waited >= cls._SL_WAIT_RETRY_DELAYS[-1]:
+            failures = 0
+        if failures >= len(cls._SL_WAIT_RETRY_DELAYS):
+            return None
+        return cls._SL_WAIT_RETRY_DELAYS[failures], failures + 1
+
+    @classmethod
+    def _sl_wait_for_accepted_execution(cls, wait):
+        """The result of `wait`, which waits for an execution the cloud API
+        accepted and reads its state, called again on a transient cloud API
+        error (issue #175). Such an error says nothing about the execution: it
+        runs, or ran, and another one could lose its verdict, so the same one
+        is waited for again. The last error is raised when it is not
+        transient, or when transient errors in a row have lasted too long."""
+        failures = 0
+        while True:
+            started = time.monotonic()
+            try:
+                return wait()
+            except Exception as e:
+                retry = cls._sl_next_wait_retry(failures, time.monotonic() - started) if cls._sl_is_transient_api_error(e) else None
+                if retry is None:
+                    raise
+                delay, failures = retry
+                logging.getLogger(__name__).warning(
+                    f"Transient cloud API error while waiting for the execution, waiting for the same one again in {delay}s: {e}"
+                )
+                time.sleep(delay)
+
+    @classmethod
+    def _sl_is_transient_wait_error(cls, error: BaseException) -> bool:
+        """Whether an error that the trigger of a provider raised while it read
+        the state of an execution is transient (issue #175): a transient cloud
+        API error, or an error raised while handling one. The ECS trigger reads
+        the tasks of the response of a throttled DescribeTasks, which has
+        none, and raises a KeyError."""
+        if cls._sl_is_transient_api_error(error):
+            return True
+        context = error.__context__
+        return isinstance(error, (KeyError, IndexError, TypeError)) and context is not None and cls._sl_is_transient_api_error(context)
+
+    @classmethod
+    def _sl_wait_error_event(cls, event) -> Optional[str]:
+        """The message of the event that a pre-load trigger fired because
+        waiting for the execution failed (issue #175), else None."""
+        if isinstance(event, dict) and event.get(cls.SL_WAIT_ERROR_EVENT_KEY):
+            return str(event[cls.SL_WAIT_ERROR_EVENT_KEY])
+        return None
+
+    @classmethod
+    def _sl_wait_error_verdict(cls, context, pre_load_wait: 'PreLoadWait', task_id: str, sentinel: bool, message: str):
+        """The verdict of a deferrable pre-load whose trigger failed while it
+        waited for the execution (issue #175): a lasting transient error, or
+        any other error of the provider's trigger. With the sentinel, it fails
+        the task without a retry, as another attempt would submit another
+        execution, which could lose the verdict of this one; without it, an
+        error means "not ready" (story 6.5), so the attempt fails like one
+        whose job failed."""
+        error = AirflowException(
+            f"Preload for task {task_id}: waiting for the execution failed: {message}"
+        )
+        if sentinel:
+            from airflow.exceptions import AirflowFailException
+            raise AirflowFailException(
+                f"Preload for task {task_id}: waiting for the execution failed, and another "
+                f"execution could lose the verdict of this one while the not-ready sentinel is configured: {message}"
+            )
+        return cls._sl_deferrable_wait_failure(context, pre_load_wait, task_id, error)
 
     @classmethod
     def _sl_sentinel_deferrable_success(cls, context, pre_load_wait: 'PreLoadWait', task_id: str, sentinel_path: str, exists_fn, delete_fn) -> bool:
@@ -2049,6 +2161,114 @@ class StarlakeDatasetMixin:
                     outlet.extra = self.extra  # attrs Dataset is not frozen
                     self.log.info(f"updating outlet {outlet} with extra {self.extra}")
         return super().pre_execute(context)
+
+class StarlakeResilientTriggerMixin:
+    """Mixin for the trigger of a provider that waits for the execution of a
+    deferrable pre-load (issue #175): Cloud Run, Dataproc, Fargate.
+
+    The provider triggers do not survive an API error that outlasts the
+    client's own retries. Airflow then fails the attempt, and the next one
+    submits another execution, possibly while the first one still runs: with
+    the ack strategy, the first one has deleted the ack file, so the second
+    one reports "not ready" and the delivery is lost. This mixin runs the
+    provider's trigger again after a transient error, so that it polls the
+    same execution, and turns a lasting or non-transient error into an event
+    that execute_complete turns into a verdict (StarlakeAirflowJob.
+    _sl_wait_error_verdict), instead of a trigger failure.
+
+    A cancellation of the trigger is never turned into a re-run: the error of
+    a provider whose client converted it is raised again, and a cancellation
+    met during the back-off between two runs, where the provider's own
+    cleanup cannot run, calls `_sl_cancelled` first.
+
+    The triggerer imports the subclass by its path, so starlake-airflow must
+    be installed where the triggerer runs, as the providers are.
+    """
+
+    def serialize(self):
+        _, kwargs = super().serialize()
+        return f"{type(self).__module__}.{type(self).__qualname__}", kwargs
+
+    @classmethod
+    def sl_from(cls, trigger):
+        """This class's trigger with the arguments of the provider's
+        `trigger`, built as the triggerer builds a trigger from its
+        serialized form."""
+        return cls(**trigger.serialize()[1])
+
+    def _sl_before_rerun(self, spent: float) -> None:
+        """Called before the provider's trigger runs again, `spent` seconds
+        after its previous run started: a subclass carries over what the
+        provider's run counts locally, such as a timeout."""
+
+    async def _sl_cancelled(self) -> None:
+        """Called when the trigger is cancelled while the provider's run,
+        which cleans up on a cancellation, is not running: a subclass does
+        that cleanup."""
+
+    @staticmethod
+    def _sl_is_cancelling(error: BaseException) -> bool:
+        """Whether `error` was raised because the trigger is being cancelled:
+        a cancellation that a client converted into another error, or met
+        while the task of the trigger is cancelling."""
+        import asyncio
+        pending, seen = [error], set()
+        while pending:
+            current = pending.pop()
+            if current is None or id(current) in seen:
+                continue
+            if isinstance(current, asyncio.CancelledError):
+                return True
+            seen.add(id(current))
+            pending.extend((current.__cause__, current.__context__))
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            return False
+        cancelling = getattr(task, "cancelling", None)
+        return bool(cancelling and cancelling())
+
+    async def run(self):
+        import asyncio
+        from airflow.triggers.base import TriggerEvent
+        failures = 0
+        while True:
+            started = time.monotonic()
+            fired = False
+            try:
+                async for event in super().run():
+                    fired = True
+                    yield event
+                return
+            except Exception as error:
+                if fired:
+                    # the verdict has been delivered already
+                    return
+                if self._sl_is_cancelling(error):
+                    # a client converted the cancellation of the trigger, so
+                    # the provider's cleanup on a cancellation did not run
+                    await self._sl_cancelled()
+                    raise
+                transient = StarlakeAirflowJob._sl_is_transient_wait_error(error)
+                retry = StarlakeAirflowJob._sl_next_wait_retry(failures, time.monotonic() - started) if transient else None
+                if retry is None:
+                    self.log.error("Waiting for the execution failed: %s", error, exc_info=error)
+                    yield TriggerEvent({
+                        "status": "error",
+                        StarlakeAirflowJob.SL_WAIT_ERROR_EVENT_KEY: f"{type(error).__name__}: {error}",
+                    })
+                    return
+                delay, failures = retry
+                self.log.warning(
+                    "Transient error while reading the state of the execution, reading it again in %ss: %s", delay, error
+                )
+                try:
+                    await asyncio.sleep(delay)
+                except asyncio.CancelledError:
+                    await self._sl_cancelled()
+                    raise
+                self._sl_before_rerun(time.monotonic() - started)
+
 
 class StarlakeCloudPreloadSensor(StarlakeDatasetMixin, BaseSensorOperator):
     """Sensor-flavor cloud pre-load waiting (story 6.5, issue #93).

@@ -89,8 +89,13 @@ def classify(monkeypatch, groups: List[List[str]]) -> None:
         return grouped, [cron for crons in grouped.values() for cron in crons]
 
     monkeypatch.setattr(starlake_orchestration, "sort_crons_by_frequency", sort_crons_by_frequency)
-    # the crons of the most frequent datasets, all of the same frequency
-    monkeypatch.setattr(starlake_snowflake_orchestration, "most_frequent_crons", lambda crons: sorted(crons))
+    # the root task classifies the crons of all the checked datasets around
+    # the anchor (issue #183): the pinned most frequent group
+    monkeypatch.setattr(
+        starlake_snowflake_orchestration,
+        "most_frequent_crons",
+        lambda crons, reference_time=None: sorted(cron for cron in crons if cron in groups[0]),
+    )
 
 
 def run(monkeypatch, groups, audit, logical_date, options, tables=WEEK):

@@ -105,29 +105,58 @@ def sl_schedule(cron: str, start_time: Optional[Union[str, datetime]] = None, fo
         start_time = parser.isoparse(start_time).astimezone(pytz.timezone(timezone))
     return croniter(cron, start_time).get_prev(datetime).strftime(format)
 
-def get_cron_frequency(cron_expression) -> timedelta:
+def get_cron_frequency(cron_expression, reference_time: Optional[datetime] = None) -> timedelta:
     """
     Calculate the timedelta between 2 executions of a cron expression.
+
+    Without a reference time, it is the gap between the next two executions
+    after now, so it changes with the wall clock for a cron that does not fire
+    at a regular interval (a weekday schedule, for instance).
+
+    With a reference time (the anchor of a run, issue #183), it is the shortest
+    of the two gaps between the last execution at or before the reference time
+    and the next two executions after it. It does not depend on the wall clock,
+    and a cron that fires on the anchor's day is measured by its gap with a
+    neighbouring execution: "0 6 * * 1-6" is daily for an anchor on Saturday at
+    03:30 (ticks on Friday, Saturday, then Monday), where the gap between the
+    next two executions alone would be two days. The executions and their
+    gaps are taken on the wall clock of the reference time's timezone, where
+    the cron fires: a daily cron is one day apart on the days clocks change
+    too, not 23 or 25 hours.
+
     :param cron_expression: A string representing the cron expression.
+    :param reference_time: The optional date time around which the executions are taken.
     :raise ValueError: If the cron expression is invalid.
     :return: The timedelta between 2 executions of the cron expression.
     """
     if not is_valid_cron(cron_expression):
         raise ValueError(f"Invalid cron expression: {cron_expression}")
-    iter = croniter(cron_expression)
+    if reference_time is None:
+        iter = croniter(cron_expression)
+        next_run = iter.get_next(datetime)
+        next_run_2 = iter.get_next(datetime)
+        return next_run_2 - next_run
+    # the wall clock of the reference time (time() drops the timezone)
+    reference_time = datetime.combine(reference_time.date(), reference_time.time())
+    iter = croniter(cron_expression, reference_time)
     next_run = iter.get_next(datetime)
     next_run_2 = iter.get_next(datetime)
-    return next_run_2 - next_run
+    previous_run = croniter(cron_expression, reference_time).get_prev(datetime)
+    if croniter(cron_expression, previous_run).get_next(datetime) == reference_time:
+        # the reference time is an execution: croniter skips it in both directions
+        previous_run = reference_time
+    return min(next_run - previous_run, next_run_2 - next_run)
 
 def sort_crons_by_frequency(cron_expressions, reference_time: Optional[datetime] = None, **kwargs) -> Tuple[Dict[int, List[str]], List[str]]:
     """
     Sort cron expressions by their frequency.
 
     :param cron_expressions: A list of cron expressions.
-    :param reference_time: The optional reference date time for calculating next executions. If None, Defaults to today at 00:00:00 UTC.
+    :param reference_time: The optional reference date time for calculating next executions. If None, Defaults to today at 00:00:00 UTC. When given, the frequencies are measured around it too (issue #183), instead of from the wall clock.
     :raise ValueError: If the cron expression is invalid.
     :return: A tuple of (cron expressions grouped by frequency, list of cron expressions ordered by frequency in ascending order). For each frequency, sort the list of cron expressions based on the next execution date, from the furthest to the soonest
     """
+    frequency_reference_time = reference_time
     if reference_time is None:
         from datetime import date, time
         # Today at midnight UTC
@@ -137,7 +166,7 @@ def sort_crons_by_frequency(cron_expressions, reference_time: Optional[datetime]
         )
         reference_time = datetime.fromtimestamp(today_utc_midnight.timestamp()).astimezone(pytz.timezone('UTC'))
 
-    pairs = [(expr, int(get_cron_frequency(expr).total_seconds())) for expr in cron_expressions]
+    pairs = [(expr, int(get_cron_frequency(expr, frequency_reference_time).total_seconds())) for expr in cron_expressions]
     from collections import defaultdict
 
     # Create a dictionary to store cron expressions by their frequency
@@ -238,8 +267,11 @@ def is_valid_cron(cron_expr: str) -> bool:
         # Return False if the cron expression is invalid
         return False
 
-def most_frequent_crons(all_crons: List[str]) -> Optional[List[str]]:
-    sorted_crons_by_frequency: Tuple[Dict[int, List[str]], List[str]] = sort_crons_by_frequency(all_crons)
+def most_frequent_crons(all_crons: List[str], reference_time: Optional[datetime] = None) -> Optional[List[str]]:
+    """The crons of the highest frequency among `all_crons`, measured around
+    `reference_time` when given (the anchor of a run, issue #183), else from
+    the wall clock (see get_cron_frequency)."""
+    sorted_crons_by_frequency: Tuple[Dict[int, List[str]], List[str]] = sort_crons_by_frequency(all_crons, reference_time)
     if sorted_crons_by_frequency:
         sorted_groups = sorted_crons_by_frequency[0]
         if sorted_groups:

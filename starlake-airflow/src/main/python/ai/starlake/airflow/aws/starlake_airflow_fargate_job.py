@@ -23,7 +23,7 @@ from ai.starlake.dataset import StarlakeDataset
 from ai.starlake.job import StarlakePreLoadStrategy, StarlakeSparkConfig, StarlakeExecutionEnvironment, TaskType
 
 from ai.starlake.airflow import StarlakeAirflowJob, StarlakeDatasetMixin, StarlakeCloudPreloadSensor, PreLoadWait
-from ai.starlake.airflow.starlake_airflow_job import ASYNC_SUBMIT_TASK_ID, ASYNC_CHECK_COMPLETION_TASK_ID
+from ai.starlake.airflow.starlake_airflow_job import ASYNC_SUBMIT_TASK_ID, ASYNC_CHECK_COMPLETION_TASK_ID, StarlakeResilientTriggerMixin
 
 from ai.starlake.aws import StarlakeFargateHelper
 
@@ -34,8 +34,53 @@ from airflow.exceptions import AirflowException
 from airflow.providers.amazon.aws.operators.ecs import EcsRunTaskOperator
 from airflow.providers.amazon.aws.sensors.ecs import EcsTaskStateSensor
 from airflow.providers.amazon.aws.hooks.ecs import EcsTaskStates
+from airflow.providers.amazon.aws.triggers.ecs import TaskDoneTrigger
 
 import logging
+
+class StarlakeEcsTaskDoneTrigger(StarlakeResilientTriggerMixin, TaskDoneTrigger):
+    """The provider's trigger of an ECS task, run again on a transient error
+    so that it polls the same task (issue #175): on a throttled DescribeTasks,
+    the provider's trigger raises a KeyError while it reads the response."""
+
+    async def _forward_logs(self, logs_client, next_token=None):
+        # the provider's run starts forwarding the logs from the head: a run
+        # after a transient error goes on from where the previous one stopped
+        token = await super()._forward_logs(
+            logs_client, next_token if next_token is not None else getattr(self, "_sl_logs_token", None)
+        )
+        if token is not None:
+            self._sl_logs_token = token
+        return token
+
+def _sl_wait_for_ecs_task(run_op: EcsRunTaskOperator) -> None:
+    """Issue #175 — waits for the ECS task that `run_op` started, through
+    transient errors, then checks it as the provider does (exit codes, stop
+    code). As in the provider's own wait, its log fetcher forwards the logs of
+    the task meanwhile, and the task is stopped when the wait fails while the
+    operator asks for it (stop_task_on_failure, recent providers only): it
+    could still run while the next poke starts another one."""
+    fetcher = None
+    if run_op._aws_logs_enabled():
+        fetcher = run_op.task_log_fetcher = run_op._get_task_log_fetcher()
+        fetcher.start()
+    try:
+        StarlakeAirflowJob._sl_wait_for_accepted_execution(run_op._wait_for_task_ended)
+    except Exception:
+        if getattr(run_op, "stop_task_on_failure", False):
+            try:
+                run_op.client.stop_task(
+                    cluster=run_op.cluster, task=run_op.arn, reason="Waiting for the task failed; cleanup by Airflow"
+                )
+            except Exception as stop_error:
+                logging.getLogger(__name__).warning(f"ECS task {run_op.arn} could not be stopped: {stop_error}")
+        raise
+    finally:
+        if fetcher is not None:
+            fetcher.stop()
+            fetcher.join()
+    # the provider's check of the stopped task, which reads its state once more
+    StarlakeAirflowJob._sl_retry_transient(run_op._after_execution)
 
 class StarlakeAirflowFargateJob(StarlakeAirflowJob):
     def __init__(self, filename: str=None, module_name: str=None, pre_load_strategy: Union[StarlakePreLoadStrategy, str, None] = None, options: Optional[dict] = None, **kwargs):
@@ -187,15 +232,22 @@ class StarlakeAirflowFargateJob(StarlakeAirflowJob):
             # ad-hoc operator below is never a live task instance, so it cannot
             # render Jinja itself.
             def _submit_and_wait(context, payload, _common=common):
+                # issue #175 — the provider only starts the task: waiting for
+                # it here keeps it going through a transient error. The
+                # provider's own wait fails at once on a throttled
+                # DescribeTasks, and recent providers then stop the task
                 run_op = EcsRunTaskOperator(
                     task_id=f"{task_id}_poke",
                     overrides=payload,
-                    wait_for_completion=True,
+                    wait_for_completion=False,
                     do_xcom_push=False,
                     **_common
                 )
                 try:
                     run_op.execute(context)
+                    if not run_op.arn:
+                        raise AirflowException("ECS returned no task")
+                    _sl_wait_for_ecs_task(run_op)
                 except Exception as e:
                     if run_op.arn:
                         # the task was started: it runs, or ran, so this is
@@ -275,6 +327,9 @@ class StarlakeAirflowFargateJob(StarlakeAirflowJob):
                     preload=preload,
                     sentinel_path=sentinel_path,
                     sentinel_aws_conn_id=aws_conn_id,
+                    # issue #181 — the marker is read under the scope of the
+                    # submission, whose task wrote it
+                    sentinel_scope_task_id=run_task.task_id,
                 )
                 run_task >> completion_sensor
             return task_completion_sensors
@@ -421,6 +476,15 @@ class FargateTaskOperator(StarlakeDatasetMixin, EcsRunTaskOperator):
                 return False
             return None
 
+    def defer(self, *args, **kwargs):
+        # issue #175 — a deferrable pre-load waits through a trigger that
+        # polls the same task again after a transient error, instead of
+        # failing the attempt, whose retry would start another task
+        trigger = kwargs.get("trigger")
+        if self.preload and self.pre_load_wait is not None and type(trigger) is TaskDoneTrigger:
+            kwargs["trigger"] = StarlakeEcsTaskDoneTrigger.sl_from(trigger)
+        return super().defer(*args, **kwargs)
+
     def execute_complete(self, context, event=None):
         # story 6.5 (issue #93) — deferrable pre-load waiting resume. Success →
         # truthy XCom (skip_or_start proceeds). A failure (EcsRunTaskOperator
@@ -431,6 +495,12 @@ class FargateTaskOperator(StarlakeDatasetMixin, EcsRunTaskOperator):
         # _sl_cloud_failure_swallowed.
         if not (self.preload and self.pre_load_wait is not None):
             return super().execute_complete(context, event)
+        wait_error = StarlakeAirflowJob._sl_wait_error_event(event)
+        if wait_error is not None:
+            # issue #175 — the trigger failed while it waited for the task
+            return StarlakeAirflowJob._sl_wait_error_verdict(
+                context, self.pre_load_wait, self.task_id, bool(self.sentinel_path), wait_error
+            )
         resume = super().execute_complete
         try:
             if self.sentinel_path:
@@ -471,6 +541,7 @@ class FargateTaskStateSensor(StarlakeDatasetMixin, EcsTaskStateSensor):
         preload: bool = False,
         sentinel_path: Optional[str] = None,
         sentinel_aws_conn_id: str = 'aws_default',
+        sentinel_scope_task_id: Optional[str] = None,
         **kwargs
     ) -> None:
         super().__init__(
@@ -487,6 +558,9 @@ class FargateTaskStateSensor(StarlakeDatasetMixin, EcsTaskStateSensor):
         # story 6.12 (issue #122) — not-ready sentinel (preload only)
         self.sentinel_path = sentinel_path
         self.sentinel_aws_conn_id = sentinel_aws_conn_id
+        # issue #181 — the task that submitted the ECS task: the marker is
+        # read under its scope (None: this sensor's own)
+        self.sentinel_scope_task_id = sentinel_scope_task_id
         if sentinel_path:
             # issue #162 — rendered like the submission's --notReadySentinel
             # arg, or a templated prefix is polled at its raw path
@@ -530,7 +604,8 @@ class FargateTaskStateSensor(StarlakeDatasetMixin, EcsTaskStateSensor):
                                 aws_conn_id=self.sentinel_aws_conn_id,
                             )()
                             ready = StarlakeAirflowJob._sl_sentinel_ready(
-                                self.sentinel_path, context, exists_fn, delete_fn
+                                self.sentinel_path, context, exists_fn, delete_fn,
+                                scope_task_id=self.sentinel_scope_task_id,
                             )
                             return PokeReturnValue(True, ready)
                         return PokeReturnValue(True, True)

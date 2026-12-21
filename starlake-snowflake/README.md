@@ -234,6 +234,7 @@ The root task of each `SnowflakeDag` contains a `StoredProcedureCall` that perfo
 2. Guards against duplicate runs for the same scheduled date
 3. Validates each tracked upstream dataset for freshness
    - A dependency whose cron skips the day of the scheduled date (a load from Monday to Saturday, for a Sunday run) is checked against its latest event, from the period of its latest tick up to the scheduled date (since 0.4.4, issue #177). It used to wait for its next tick, a later day, so the pipeline never ran for that day. On a day with a tick, the root task still waits for that tick, even a later one, when the dependency's cron is among the most frequent ones of the pipeline (the crons with the shortest interval between two ticks)
+   - The most frequent crons are chosen when the root task runs, among the crons of all the tracked datasets, and measured around the scheduled date (since 0.4.5, issue #183): the shortest gap between a cron's latest tick at or before it and its next two ticks. They were chosen when the DAG was built, from the wall clock: built after Friday's 06:00 tick, a load from Monday to Saturday was two days apart (Saturday, then Monday), not most frequent, and every Friday run until the next deployment accepted its Thursday event
 4. Propagates the result via `SYSTEM$SET_RETURN_VALUE`:
    - Non-empty string (scheduled date) if all datasets are present
    - Empty string if any required dataset is missing
